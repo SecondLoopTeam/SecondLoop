@@ -16,6 +16,10 @@ import type {
   GraphIR,
   GraphMutation,
   ImportWorkflowResult,
+  MigrationChannelStatus,
+  MigrationDeepLinkPayload,
+  MigrationEvent,
+  MigrationWorkflowSummary,
   MutateWorkbenchResponse,
   PendingApproval,
   PreflightAction,
@@ -273,9 +277,26 @@ import {
   type LoginHandbackPendingMarker,
 } from './shell/BrowserLoginDrawer.js';
 import { LiveWatchOverlay } from './shell/LiveWatchOverlay.js';
-import { isDesktopRuntime } from './desktop/bridge.js';
+import {
+  getMigrationChannelStatus,
+  hasDesktopMigrationCapability,
+  importMigrationSecretFromClipboard,
+  isDesktopRuntime,
+  resetMigrationTrialCircuit,
+  startMigrationChannel,
+  stopMigrationChannel,
+  submitMigrationSecretValue,
+  subscribeMigrationEvents,
+  subscribeNotificationDeepLinks,
+} from './desktop/bridge.js';
+import type {
+  MigrationSecretRow,
+  MigrationSecretSubmitInput,
+  MigrationSecretSubmitResult,
+} from './desktop/bridge.js';
 import { DesktopOnboardingScreen } from './desktop/DesktopOnboardingScreen.js';
 import { DesktopManagerDrawer } from './desktop/DesktopManagerDrawer.js';
+import { MigrationChannelDrawer } from './shell/MigrationChannelDrawer.js';
 import {
   liveWatchCollapsedHeightForFloor,
   liveWatchRightClearanceForCanvas,
@@ -717,6 +738,18 @@ type SkillRefreshResult = { skills: SkillSummary[]; skillsUnavailable: boolean }
 /** The graph and draft generation an async handler started against. */
 type DraftScope = { epoch: number; graphId: string };
 
+/** The last real committed draft state a failed workflow switch may roll back to (P1-B). */
+type CommittedDraftRollback = {
+  graphId: string | null;
+  url: string;
+  newDraft: boolean;
+  state: WorkbenchState | null;
+  dirty: boolean;
+  runId: string | null;
+  pause: { graphId: string; epoch: number } | null;
+  notice: { graphId: string; title: string; collapsed: boolean } | null;
+};
+
 /**
  * A Chinese line for a `POST /api/runs` 422 that is not the model-preflight gate (for example
  * a replacement model disabled between the dialog opening and the click). The server usually
@@ -814,6 +847,134 @@ export async function refreshVersionStateGuarded(
   }
 }
 
+function hydrateMigrationGuide(guideText: string, token: string): string {
+  const trimmed = token.trim();
+  if (trimmed === '') return guideText;
+  // The guide template deliberately keeps the live bearer token out of #204's static text and
+  // out of status snapshots. The trusted desktop start result carries both once; hydrate only
+  // in renderer memory so the copied guide is usable without persisting the token anywhere.
+  return guideText.split('<MIGRATION_TOKEN>').join(trimmed);
+}
+
+/** The channel identity used to invalidate late async results when a session starts/stops. */
+function migrationChannelSessionKey(status: MigrationChannelStatus | null | undefined): string {
+  if (status?.enabled !== true) return 'closed';
+  return `enabled:${status.createdAt ?? 'unknown'}`;
+}
+
+/** Insert/replace one migrated workflow in a channel status without mutating the snapshot. */
+function mergeMigrationWorkflowSummary(
+  status: MigrationChannelStatus | null,
+  workflow: MigrationWorkflowSummary,
+): MigrationChannelStatus | null {
+  if (status === null) return status;
+  return {
+    ...status,
+    migratedWorkflows: [
+      ...status.migratedWorkflows.filter(
+        (candidate) => candidate.graphId !== workflow.graphId,
+      ),
+      workflow,
+    ],
+  };
+}
+
+/** How often an open, enabled migration drawer re-reads secret metadata (placeholders emit no event). */
+const MIGRATION_SECRET_POLL_MS = 2000;
+
+function pendingApprovalMatchesDeepLink(
+  entry: PendingApproval,
+  target: {
+    runId: string;
+    nodeId: string;
+    kind?: NonNullable<MigrationDeepLinkPayload['checkpointKind']>;
+    sessionId?: string;
+  },
+): boolean {
+  if (entry.runId !== target.runId) return false;
+  if (entry.nodeId !== target.nodeId && entry.artifactNodeId !== target.nodeId) return false;
+  if (target.kind !== undefined && entry.checkpointKind !== target.kind) return false;
+  if (
+    target.sessionId !== undefined &&
+    target.sessionId !== '' &&
+    entry.browserSessionId !== target.sessionId
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** A notification deep link must not auto-open a suspended or expired checkpoint form. */
+function pendingApprovalIsUnusableForNotification(
+  entry: Pick<PendingApproval, 'suspended' | 'deadlineAt'>,
+): boolean {
+  if (entry.suspended === true) return true;
+  const deadline = entry.deadlineAt;
+  if (deadline === undefined || deadline === '') return false;
+  const deadlineMs = Date.parse(deadline);
+  return !Number.isNaN(deadlineMs) && deadlineMs <= Date.now();
+}
+
+function migrationScopeGraphIds(status: MigrationChannelStatus): Set<string> {
+  const scopeGraphIds = new Set<string>();
+  for (const graphId of status.allowedGraphIds ?? []) scopeGraphIds.add(graphId);
+  for (const workflow of status.migratedWorkflows ?? []) scopeGraphIds.add(workflow.graphId);
+  return scopeGraphIds;
+}
+
+/** The referenced workflow that actually belongs to this migration session, if any. */
+function migrationMatchingWorkflowId(
+  variable: EnvironmentVariableMeta,
+  status: MigrationChannelStatus,
+): string | undefined {
+  const scopeGraphIds = migrationScopeGraphIds(status);
+  for (const workflow of variable.referencedWorkflows ?? []) {
+    if (workflow.id !== '' && scopeGraphIds.has(workflow.id)) return workflow.id;
+  }
+  return undefined;
+}
+
+/**
+ * Keep only pending secret placeholders that belong to this migration session (R1 P1-4).
+ *
+ * Placeholders created by the loopback channel carry `updatedBy.actorId === 'migration-channel'`
+ * and optionally a workflowId; workflow references narrow them further. Unrelated workspace
+ * pending secrets must not leak into the migration drawer just because `/secrets/placeholders`
+ * emits no event.
+ */
+function isMigrationRelevantPendingSecret(
+  variable: EnvironmentVariableMeta,
+  status: MigrationChannelStatus,
+): boolean {
+  if (variable.kind !== 'secret') return false;
+  if (!(variable.status === 'pending' || !variable.filled)) return false;
+  const scopeGraphIds = migrationScopeGraphIds(status);
+  const refIds = (variable.referencedWorkflows ?? [])
+    .map((workflow) => workflow.id)
+    .filter((id) => id !== '');
+  const actorId = variable.updatedBy?.actorId;
+  const updatedWorkflow = variable.updatedBy?.workflowId;
+  const migrationOrigin = actorId === 'migration-channel';
+  if (refIds.length > 0) {
+    if (!refIds.some((id) => scopeGraphIds.has(id))) return false;
+  } else {
+    if (!migrationOrigin) return false;
+    if (
+      updatedWorkflow !== undefined &&
+      updatedWorkflow !== '' &&
+      !scopeGraphIds.has(updatedWorkflow)
+    ) {
+      return false;
+    }
+  }
+  const startedAt = status.createdAt;
+  if (startedAt === null || startedAt === undefined || startedAt === '') return true;
+  const startedMs = Date.parse(startedAt);
+  const updatedMs = Date.parse(variable.updatedAt);
+  if (Number.isNaN(startedMs) || Number.isNaN(updatedMs)) return true;
+  return updatedMs >= startedMs;
+}
+
 export function App() {
   /**
    * The canvas view-mode router (Issue #122). The URL — specifically whether `?run=` names a
@@ -847,6 +1008,14 @@ export function App() {
    * write into the local new draft or another workflow.
    */
   const draftEpochRef = useRef(0);
+  /**
+   * Local-edit generation for draft snapshots and delayed writers (Issue #206 R1 P1-1 /
+   * Standards P1-1). Incremented on every local draft edit before a debounce/load; a silent
+   * reload that started earlier must not replace the edited draft, and a delayed write bound
+   * to an older graph/epoch/generation must never fire against the new one.
+   */
+  const draftEditEpochRef = useRef(0);
+  const draftWriteGenerationRef = useRef(0);
   const [newDraft, setNewDraft] = useState<boolean>(() => newDraftRef.current);
   const activeGraphIdRef = useRef<string | null>(
     newDraftRef.current ? null : readGraphIdFromUrl(),
@@ -879,6 +1048,83 @@ export function App() {
   const forceLocalMissingReloadRef = useRef(false);
   const retryingInitialListRef = useRef(false);
   const workbenchLoadSeqRef = useRef(0);
+  /**
+   * Provenance of the hook's `loadedRevision`: the hook updates it only on load success, and a
+   * direct `replace()` (switch/rollback/save) leaves it untouched. A revision is comparable to
+   * the shown draft only when it was loaded for the same graph and draft epoch (Issue #206 R3
+   * P1-1); otherwise the preview machine's current revision is the only authority.
+   */
+  const loadedRevisionScopeRef = useRef<{
+    graphId: string | null;
+    epoch: number;
+    revision: number;
+  } | null>(null);
+  const loadedRevisionForCurrentDraft = (draft: {
+    graph: GraphIR | null;
+    loadedRevision: number;
+  }): number | null => {
+    const activeGraphId = activeGraphIdRef.current;
+    const owner = loadedRevisionScopeRef.current;
+    if (
+      newDraftRef.current ||
+      activeGraphId === null ||
+      draft.graph === null ||
+      draft.graph.graphId !== activeGraphId ||
+      owner === null ||
+      owner.graphId !== activeGraphId ||
+      owner.epoch !== draftEpochRef.current ||
+      owner.revision !== draft.loadedRevision
+    ) {
+      return null;
+    }
+    return draft.loadedRevision;
+  };
+  const currentDraftRevision = (draft: {
+    graph: GraphIR | null;
+    loadedRevision: number;
+  }): number => {
+    const loaded = loadedRevisionForCurrentDraft(draft);
+    return loaded === null
+      ? previewRevisionRef.current
+      : Math.max(loaded, previewRevisionRef.current);
+  };
+  const revisionForRollbackSnapshot = (draft: {
+    graph: GraphIR | null;
+    loadedRevision: number;
+  }): number => {
+    // Once the preview machine has been seeded it owns the displayed draft's revision. Never
+    // fold in a hook loadedRevision that may still belong to the previous graph.
+    if (seeded.current) return previewRevisionRef.current;
+    return currentDraftRevision(draft);
+  };
+  const draftSwitchScopeRef = useRef<(DraftScope & { token: number }) | null>(null);
+  const draftSwitchSeqRef = useRef(0);
+  const [draftSwitchScopeState, setDraftSwitchScopeState] = useState<DraftScope | null>(null);
+  const beginDraftSwitch = useCallback((scope: DraftScope): number => {
+    const token = ++draftSwitchSeqRef.current;
+    draftSwitchScopeRef.current = { ...scope, token };
+    setDraftSwitchScopeState(scope);
+    return token;
+  }, []);
+  const endDraftSwitch = useCallback((scope: DraftScope, token: number): void => {
+    const current = draftSwitchScopeRef.current;
+    if (
+      current === null ||
+      current.graphId !== scope.graphId ||
+      current.epoch !== scope.epoch ||
+      current.token !== token
+    ) {
+      return;
+    }
+    draftSwitchScopeRef.current = null;
+    setDraftSwitchScopeState(null);
+  }, []);
+  const isDraftSwitchLoading = useCallback((scope: DraftScope): boolean => {
+    const loading = draftSwitchScopeRef.current;
+    return (
+      loading !== null && loading.graphId === scope.graphId && loading.epoch === scope.epoch
+    );
+  }, []);
   const latestWorkbenchLoadRef = useRef<{
     seq: number;
     promise: Promise<WorkbenchState>;
@@ -954,7 +1200,7 @@ export function App() {
               graph: current.graph,
               blackboard: current.blackboard,
               positions: current.positions,
-              revision: Math.max(current.loadedRevision, previewRevisionRef.current),
+              revision: currentDraftRevision(current),
               canUndo: current.canUndo,
               canRedo: current.canRedo,
             };
@@ -974,7 +1220,7 @@ export function App() {
           // A graph mismatch means the hook has not rendered the load we are comparing with
           // (or the operator switched away); it is not local progress.
           if (activeGraphId === null || current.graph.graphId !== activeGraphId) return false;
-          const currentRevision = Math.max(current.loadedRevision, previewRevisionRef.current);
+          const currentRevision = currentDraftRevision(current);
           // An older committed revision cannot be progress beyond the incoming load.
           if (currentRevision < resolved.revision) return false;
           if (currentRevision > resolved.revision) return true;
@@ -1005,7 +1251,9 @@ export function App() {
             try {
               const newerState = await superseded.promise;
               if (newDraftRef.current) return localNewDraftWorkbench();
-              if (hookHasLocalProgressBeyond(newerState)) return currentHookState();
+              if (hookHasLocalProgressBeyond(newerState)) {
+                return currentHookState();
+              }
               return newerState;
             } catch {
               return ownStateMatchesCurrent(state) ? state : currentHookState();
@@ -1046,6 +1294,15 @@ export function App() {
           try {
             const state = await request;
             const resolved = await resolveLoadedState(state);
+            const activeGraphId = newDraftRef.current ? null : activeGraphIdRef.current;
+            loadedRevisionScopeRef.current = {
+              graphId: resolved.graph.graphId,
+              epoch:
+                !newDraftRef.current && resolved.graph.graphId === activeGraphId
+                  ? draftEpochRef.current
+                  : -1,
+              revision: resolved.revision,
+            };
             record.settled = true;
             record.resolvedState = resolved;
             return resolved;
@@ -1075,11 +1332,24 @@ export function App() {
     [],
   );
   /** Capture the current graph + draft generation, or null when no request may leave. */
-  const captureDraftScope = useCallback((): DraftScope | null => {
-    const graphId = activeGraphIdRef.current;
-    if (newDraftRef.current || graphId === null) return null;
-    return { epoch: draftEpochRef.current, graphId };
-  }, []);
+  const captureDraftScope = useCallback(
+    (options?: { allowSwitching?: boolean }): DraftScope | null => {
+      const graphId = activeGraphIdRef.current;
+      if (newDraftRef.current || graphId === null) return null;
+      const scope = { epoch: draftEpochRef.current, graphId };
+      const loading = draftSwitchScopeRef.current;
+      if (
+        options?.allowSwitching !== true &&
+        loading !== null &&
+        loading.graphId === scope.graphId &&
+        loading.epoch === scope.epoch
+      ) {
+        return null;
+      }
+      return scope;
+    },
+    [],
+  );
   /** Whether the captured scope is still the draft on screen (no new-draft entry, no switch). */
   const isDraftScopeCurrent = useCallback(
     (scope: DraftScope): boolean =>
@@ -1110,6 +1380,21 @@ export function App() {
   >(null);
   const workbenchRef = useRef(workbench);
   workbenchRef.current = workbench;
+  /**
+   * Issue #206 R2 S1: adopt a validated server snapshot without going through the hook's
+   * `load()`. Callers check graph scope, session, request sequence and edit generation after
+   * the GET returns and before this runs, so a slow response cannot overwrite local edits.
+   */
+  const applyWorkbenchSnapshot = useCallback((state: WorkbenchState): void => {
+    workbenchRef.current.replace(
+      state.graph,
+      state.blackboard,
+      state.canUndo,
+      state.canRedo,
+      state.positions,
+    );
+    previewRevisionRef.current = state.revision;
+  }, []);
 
   /**
    * Issue #120 §2: preview-only layout state and the #82 single-step hold.
@@ -1269,7 +1554,7 @@ export function App() {
    */
   const selectedRunIdRef = useRef(selectedRunId);
   /** A ref so the popstate listener can switch workflows without depending on the callback. */
-  const switchWorkflowRef = useRef<(graphId: string) => Promise<void>>(async () => undefined);
+  const switchWorkflowRef = useRef<(graphId: string) => Promise<boolean>>(async () => false);
   const previewSeqRef = useRef(0);
   const previewReqSeqRef = useRef<Record<string, number>>({});
   const runArtifactIdsRef = useRef<Record<string, string>>({});
@@ -1410,6 +1695,107 @@ export function App() {
   const viewingSnapshotRef = useRef(false);
   /** A neutral top-centre notice (e.g. a refused connection); clears itself after a beat. */
   const [toast, setToast] = useState<string | null>(null);
+  /* ---- Issue #206: migrate from external assistant (desktop-only local channel) ---- */
+  const [migrationDrawerOpen, setMigrationDrawerOpen] = useState(false);
+  const [migrationStatus, setMigrationStatus] = useState<MigrationChannelStatus | null>(null);
+  const [migrationGuideText, setMigrationGuideText] = useState<string | null>(null);
+  const [migrationError, setMigrationError] = useState<string | null>(null);
+  const [migrationBusy, setMigrationBusy] = useState(false);
+  const [migrationPendingSecrets, setMigrationPendingSecrets] = useState<MigrationSecretRow[]>([]);
+  const [migrationReadySecrets, setMigrationReadySecrets] = useState<MigrationSecretRow[]>([]);
+  const [migrationSecretsWarning, setMigrationSecretsWarning] = useState<string | null>(null);
+  const [migrationDraftNotice, setMigrationDraftNotice] = useState<{
+    graphId: string;
+    title: string;
+    collapsed: boolean;
+  } | null>(null);
+  const migrationStatusRef = useRef<MigrationChannelStatus | null>(null);
+  const migrationDrawerOpenRef = useRef(false);
+  migrationDrawerOpenRef.current = migrationDrawerOpen;
+  const importedMigrationKeysRef = useRef<Set<string>>(new Set());
+  const appMountedRef = useRef(true);
+  /** Channel-session identity and monotonic counters invalidate late async write-backs. */
+  const migrationSessionEpochRef = useRef(0);
+  const migrationSessionKeyRef = useRef('closed');
+  const migrationStatusReqSeqRef = useRef(0);
+  const migrationSecretsReqSeqRef = useRef(0);
+  /** Counts in-flight secret metadata reads so the 2s poll skips while one is pending. */
+  const migrationSecretsInFlightRef = useRef(0);
+  const migrationRunsReqSeqRef = useRef(0);
+  const migrationActionSeqRef = useRef(0);
+  const migrationWorkflowEventSeqRef = useRef(0);
+  const migrationDraftEventSeqRef = useRef<Record<string, number>>({});
+  const migrationDeepLinkSeqRef = useRef(0);
+  const pendingNotificationApprovalRef = useRef<{
+    seq: number;
+    graphId: string;
+    graphEpoch: number;
+    runId: string;
+    nodeId: string;
+    kind: NonNullable<MigrationDeepLinkPayload['checkpointKind']>;
+    sessionId?: string;
+  } | null>(null);
+  /**
+   * Set when an external `draft_updated` arrives for a dirty draft (Issue #206 R1 P1-1).
+   * Delayed position/shared-setting writers bound to this graph+epoch are paused, and any
+   * in-flight 409 for the paused draft is barred from reloading over the local edits.
+   */
+  const migrationDraftPauseRef = useRef<{ graphId: string; epoch: number } | null>(null);
+  /**
+   * Issue #206 R3 P1-2: a clean active draft's `draft_updated` handler is syncing an external
+   * revision (workflow refresh, GET, layout save). Scoped by graph+epoch and released by token
+   * so a late stale flow cannot clear a newer event's barrier.
+   */
+  const migrationExternalSyncRef = useRef<{
+    graphId: string;
+    epoch: number;
+    token: number;
+    title: string;
+  } | null>(null);
+  const migrationExternalSyncSeqRef = useRef(0);
+  /** Last real committed snapshot for nested switch rollback; never holds a temp empty shell. */
+  const lastCommittedRollbackRef = useRef<CommittedDraftRollback | null>(null);
+  /** Latest `draft_updated` info per graph, kept even while that graph is mid-switch (P1-A). */
+  const migrationDraftUpdateInfoRef = useRef<
+    Record<string, { seq: number; title: string; updatedAt: string }>
+  >({});
+  /** Post-unlock merged reload fallback when a switch exhausts its in-lock refetch budget. */
+  const pendingSwitchDraftReloadRef = useRef<{
+    graphId: string;
+    title: string;
+    seq: number;
+  } | null>(null);
+  const migrationDraftReloadRef = useRef<
+    | ((
+        graphId: string,
+        title: string,
+        options?: { manual?: boolean; guard?: () => boolean },
+      ) => Promise<boolean>)
+    | null
+  >(null);
+  const isMigrationDraftWritePaused = useCallback((scope: DraftScope): boolean => {
+    const pause = migrationDraftPauseRef.current;
+    return pause !== null && pause.graphId === scope.graphId && pause.epoch === scope.epoch;
+  }, []);
+  const isMigrationExternalSyncInFlight = useCallback((scope: DraftScope): boolean => {
+    const sync = migrationExternalSyncRef.current;
+    return (
+      sync !== null && sync.graphId === scope.graphId && sync.epoch === scope.epoch
+    );
+  }, []);
+  const applyMigrationStatus = useCallback((status: MigrationChannelStatus | null): void => {
+    const nextKey = migrationChannelSessionKey(status);
+    if (nextKey !== migrationSessionKeyRef.current) {
+      migrationSessionKeyRef.current = nextKey;
+      migrationSessionEpochRef.current += 1;
+      migrationSecretsReqSeqRef.current += 1;
+      migrationRunsReqSeqRef.current += 1;
+    }
+    // Any status mutation invalidates older status/list readbacks (events can race each other).
+    migrationStatusReqSeqRef.current += 1;
+    migrationStatusRef.current = status;
+    setMigrationStatus(status);
+  }, []);
   /* ---- Issue #52 stage B: trial sampling, per-item lists, batch review console ---- */
   const [trialState, setTrialState] = useState<TrialState>(DEFAULT_TRIAL_STATE);
   /** Runs started with a narrowing trial scope, so their artifacts carry 「试跑预览」. */
@@ -1752,6 +2138,13 @@ export function App() {
     // Initial resolution re-affirms the graph already named by `?graph=`; that is not a
     // switch, so keep its epoch stable for the initial workbench load.
     if (switching || leavingNewDraft) draftEpochRef.current += 1;
+    if (switching || leavingNewDraft) {
+      // Invalidate delayed draft writers and any migration draft hold bound to the graph
+      // being left (Issue #206 R1 Standards P1-1).
+      draftWriteGenerationRef.current += 1;
+      migrationDraftPauseRef.current = null;
+      setMigrationDraftNotice(null);
+    }
     if (leavingNewDraft) {
       newDraftRef.current = false;
       setNewDraft(false);
@@ -2223,8 +2616,16 @@ export function App() {
    * reliably, and the pending timer would otherwise be cleared on unmount with the edit
    * unwritten.
    */
-  const pendingBlackboardRef = useRef<BlackboardSnapshot | null>(null);
-  const pendingPositionsRef = useRef<CanvasPositions | null>(null);
+  const pendingBlackboardRef = useRef<{
+    next: BlackboardSnapshot;
+    scope: DraftScope;
+    generation: number;
+  } | null>(null);
+  const pendingPositionsRef = useRef<{
+    positions: CanvasPositions;
+    scope: DraftScope;
+    generation: number;
+  } | null>(null);
 
   /*
    * Where a dropped-in card should land, held until its add+connect batch is applied.
@@ -2469,7 +2870,9 @@ export function App() {
           if (!active) return;
           setRunHistory(page.runs);
           setRunCursor(page.nextCursor ?? null);
-          setPendingApprovals(pending.approvals.filter((entry) => !isHiddenSuspendedInterruption(entry)));
+          setPendingApprovals(
+            pending.approvals.filter((entry) => !isHiddenSuspendedInterruption(entry)),
+          );
         })
         .catch((cause: unknown) => {
           if (active) setShellError(messageOf(cause));
@@ -2669,6 +3072,10 @@ export function App() {
   // only counts as displayed when it belongs to the run currently in the URL, so a previous
   // run's frozen graph can never leak into a just-entered one (review P1-3).
   const viewingSnapshot = historyMode;
+  const draftSwitching =
+    draftSwitchScopeState !== null &&
+    !newDraft &&
+    activeGraphId === draftSwitchScopeState.graphId;
   const effectiveSnapshotGraph =
     snapshotRunId !== null && snapshotRunId === viewMode.location.runId ? snapshotGraph : null;
   const effectiveSnapshotVersion =
@@ -3166,6 +3573,7 @@ export function App() {
     [canvasEvents, displayGraph, workbench.graph],
   );
   const desktopRuntime = isDesktopRuntime();
+  const migrationCapable = hasDesktopMigrationCapability();
   const desktopOnboardingBlocked = desktopRuntime && !desktopOnboardingDismissed;
   const loginWindowStream =
     loginDrawer === null ? undefined : streams[loginDrawer.nodeId];
@@ -3728,13 +4136,31 @@ export function App() {
   const reloadAfterConflict = useCallback(async () => {
     const scope = captureDraftScope();
     if (scope === null) return;
+    // Issue #206 R2 S1 / R3 P1-2: fetch the server snapshot without side effects, then
+    // re-check the paused/in-flight-sync/edited state that may have changed while the GET was
+    // in flight before applying it. Paused conflicts still read (so the race where this GET
+    // returns before the event's own sync GET is exercised), but never adopt the snapshot.
+    const startedEditEpoch = draftEditEpochRef.current;
     try {
-      // The returned state, not `workbench.loadedRevision`: that field still holds the value
-      // from the render that started this call, so seeding from it would re-arm the same
-      // stale revision that just lost the race.
-      const state = await workbench.reload();
-      if (!isDraftScopeCurrent(scope)) return;
-      previewRevisionRef.current = state.revision;
+      const state = await getWorkbench(scope.graphId);
+      if (!appMountedRef.current || !isDraftScopeCurrent(scope)) return;
+      if (state.graph.graphId !== scope.graphId) return;
+      if (
+        isMigrationDraftWritePaused(scope) ||
+        isMigrationExternalSyncInFlight(scope) ||
+        draftEditEpochRef.current !== startedEditEpoch
+      ) {
+        const currentPreview = previewRef.current;
+        dispatch({
+          type: 'conflicted',
+          revision: previewRevisionRef.current,
+          canUndo: currentPreview.canUndo,
+          canRedo: currentPreview.canRedo,
+          error: 'revision_conflict',
+        });
+        return;
+      }
+      applyWorkbenchSnapshot(state);
       // The reloaded revision is the only one the client may build on now, so the preview
       // computed against the old one is dropped instead of being replayed. It is reported as
       // a conflict rather than an error: the operator's edit did not fail, it lost a race.
@@ -3746,20 +4172,27 @@ export function App() {
         error: 'revision_conflict',
       });
     } catch (cause) {
-      if (!isDraftScopeCurrent(scope)) return;
+      if (!appMountedRef.current || !isDraftScopeCurrent(scope)) return;
       // Recovery is best-effort. The caller is already in a catch block for the original
       // 409, so letting this throw would replace "someone else saved first" with a raw
       // network error and hide what actually happened.
-      dispatch({ type: 'conflicted', revision: preview.revision, error: messageOf(cause) });
+      dispatch({ type: 'conflicted', revision: previewRevisionRef.current, error: messageOf(cause) });
     }
-    if (!isDraftScopeCurrent(scope)) return;
+    if (!appMountedRef.current || !isDraftScopeCurrent(scope)) return;
     // P2-5: the reload swapped the draft under a pending focus request; drop it so a stale
     // fitBounds cannot override the freshly loaded canvas.
     setFocusBounds(null);
     // The server draft moved under us; re-read the skill list too so a skill that changed
     // with the winning write does not stay flagged from a stale snapshot.
     void refreshSkills();
-  }, [captureDraftScope, isDraftScopeCurrent, preview.revision, refreshSkills, workbench]);
+  }, [
+    applyWorkbenchSnapshot,
+    captureDraftScope,
+    isDraftScopeCurrent,
+    isMigrationDraftWritePaused,
+    isMigrationExternalSyncInFlight,
+    refreshSkills,
+  ]);
 
   /**
    * The layout flush a card drag ends with.
@@ -3780,12 +4213,32 @@ export function App() {
    * a graph it never validated — Issue #120 P1-A).
    */
   const flushPositions = useCallback(
-    async (positions: CanvasPositions): Promise<{ revision: number | null; conflict: boolean }> => {
-      const graph = workbenchRef.current.graph;
-      const blackboard = workbenchRef.current.blackboard;
-      if (graph === null || blackboard === null) return { revision: null, conflict: false };
-      const scope = captureDraftScope();
+    async (
+      positions: CanvasPositions,
+      boundScope?: DraftScope,
+      boundGeneration?: number,
+    ): Promise<{ revision: number | null; conflict: boolean }> => {
+      const scope = boundScope ?? captureDraftScope();
       if (scope === null) return { revision: null, conflict: false };
+      const generation = boundGeneration ?? draftWriteGenerationRef.current;
+      if (
+        !isDraftScopeCurrent(scope) ||
+        isDraftSwitchLoading(scope) ||
+        generation !== draftWriteGenerationRef.current
+      ) {
+        return { revision: null, conflict: false };
+      }
+      if (isMigrationDraftWritePaused(scope)) return { revision: null, conflict: false };
+      const workbenchNow = workbenchRef.current;
+      const graph = workbenchNow.graph;
+      const blackboard = workbenchNow.blackboard;
+      if (
+        graph === null ||
+        blackboard === null ||
+        graph.graphId !== scope.graphId
+      ) {
+        return { revision: null, conflict: false };
+      }
       const task = (async (): Promise<{ revision: number | null; conflict: boolean }> => {
         try {
           const saved = await saveWorkbench({
@@ -3796,17 +4249,24 @@ export function App() {
             pushUndo: false,
             graphId: scope.graphId,
           });
+          const currentPreview = previewRef.current;
+          if (generation !== draftWriteGenerationRef.current) {
+            return { revision: null, conflict: false };
+          }
           if (!isDraftScopeCurrent(scope)) return { revision: null, conflict: false };
           dispatch({
             type: 'reset',
             revision: saved.revision,
-            canUndo: preview.canUndo,
+            canUndo: currentPreview.canUndo,
             canRedo: saved.canRedo,
           });
           previewRevisionRef.current = saved.revision;
           return { revision: saved.revision, conflict: false };
         } catch (cause) {
           if (!isDraftScopeCurrent(scope)) return { revision: null, conflict: false };
+          if (generation !== draftWriteGenerationRef.current) {
+            return { revision: null, conflict: false };
+          }
           if (cause instanceof ApiRequestError && cause.status === 409) {
             await reloadAfterConflict();
             return { revision: null, conflict: true };
@@ -3823,7 +4283,13 @@ export function App() {
         if (positionsFlushInFlightRef.current === task) positionsFlushInFlightRef.current = null;
       }
     },
-    [captureDraftScope, isDraftScopeCurrent, preview.canUndo, reloadAfterConflict],
+    [
+      captureDraftScope,
+      isDraftScopeCurrent,
+      isDraftSwitchLoading,
+      isMigrationDraftWritePaused,
+      reloadAfterConflict,
+    ],
   );
 
   /**
@@ -3843,8 +4309,17 @@ export function App() {
       let conflict = false;
       const pending = pendingPositionsRef.current;
       pendingPositionsRef.current = null;
-      if (pending !== null) {
-        const result = await flushPositions(pending);
+      if (
+        pending !== null &&
+        pending.generation === draftWriteGenerationRef.current &&
+        isDraftScopeCurrent(pending.scope) &&
+        !isMigrationDraftWritePaused(pending.scope)
+      ) {
+        const result = await flushPositions(
+          pending.positions,
+          pending.scope,
+          pending.generation,
+        );
         conflict = conflict || result.conflict;
       }
       const inFlight = positionsFlushInFlightRef.current;
@@ -3857,7 +4332,7 @@ export function App() {
       // that newer revision rather than the stale one this call started with (Issue #120 P2-10).
       return { revision: previewRevisionRef.current, conflict };
     },
-    [flushPositions],
+    [flushPositions, isDraftScopeCurrent, isMigrationDraftWritePaused],
   );
   // Expose the debounce-convergence helper to `handleProposalArrived` (declared above, before
   // this callback exists) through a ref so the streaming auto-preview entry can kick it off.
@@ -5024,26 +5499,125 @@ export function App() {
    * snapshot is written once the current write lands, each time rebuilt against the revision
    * and baseline that write just committed.
    */
-  const sharedPersistPendingRef = useRef<{ next: BlackboardSnapshot; label: string } | null>(null);
+  const sharedPersistPendingRef = useRef<{
+    next: BlackboardSnapshot;
+    label: string;
+    scope: DraftScope;
+    generation: number;
+  } | null>(null);
   const sharedPersistRunningRef = useRef(false);
+  /** Synchronously drop queued/delayed draft writers and invalidate in-flight ones. */
+  const discardPendingDraftWrites = useCallback((): void => {
+    if (positionsTimer.current !== null) {
+      clearTimeout(positionsTimer.current);
+      positionsTimer.current = null;
+    }
+    pendingPositionsRef.current = null;
+    if (blackboardTimer.current !== null) {
+      clearTimeout(blackboardTimer.current);
+      blackboardTimer.current = null;
+    }
+    pendingBlackboardRef.current = null;
+    sharedPersistPendingRef.current = null;
+    draftWriteGenerationRef.current += 1;
+  }, []);
+
+  /**
+   * Pause writes for a dirty draft that an external `draft_updated` just superseded on the
+   * server. Local values stay on screen, the notice remains until a successful manual refresh,
+   * and queued/in-flight writes are invalidated (Issue #206 R1 P1-1).
+   */
+  const pauseMigrationDraftWrites = useCallback(
+    (scope: DraftScope, title: string): void => {
+      setMigrationDraftNotice((current) =>
+        current !== null && current.graphId === scope.graphId
+          ? { ...current, title }
+          : { graphId: scope.graphId, title, collapsed: false },
+      );
+      const previous = migrationDraftPauseRef.current;
+      const newlyPaused =
+        previous === null ||
+        previous.graphId !== scope.graphId ||
+        previous.epoch !== scope.epoch;
+      if (newlyPaused) {
+        migrationDraftPauseRef.current = { graphId: scope.graphId, epoch: scope.epoch };
+        draftWriteGenerationRef.current += 1;
+      }
+      if (positionsTimer.current !== null) {
+        clearTimeout(positionsTimer.current);
+        positionsTimer.current = null;
+      }
+      pendingPositionsRef.current = null;
+      if (blackboardTimer.current !== null) {
+        clearTimeout(blackboardTimer.current);
+        blackboardTimer.current = null;
+      }
+      pendingBlackboardRef.current = null;
+      sharedPersistPendingRef.current = null;
+      const externalSync = migrationExternalSyncRef.current;
+      if (
+        externalSync !== null &&
+        externalSync.graphId === scope.graphId &&
+        externalSync.epoch === scope.epoch
+      ) {
+        migrationExternalSyncRef.current = null;
+      }
+    },
+    [],
+  );
+
+  /**
+   * Issue #206 R3 P1-2: while a clean `draft_updated` sync is in flight, the first local edit
+   * immediately becomes a persistent paused conflict so no 409 reload (or the original slow
+   * GET) can overwrite it. Returns true when the caller should stop arming a write.
+   */
+  const pauseMigrationDraftForExternalSync = useCallback(
+    (scope: DraftScope): boolean => {
+      const sync = migrationExternalSyncRef.current;
+      if (
+        sync === null ||
+        sync.graphId !== scope.graphId ||
+        sync.epoch !== scope.epoch
+      ) {
+        return false;
+      }
+      pauseMigrationDraftWrites(scope, sync.title);
+      return true;
+    },
+    [pauseMigrationDraftWrites],
+  );
+
 
   const flushSharedPersist = useCallback(async (): Promise<void> => {
     // A frozen history snapshot must never write the draft (Issue #52 P1-2).
     if (viewingSnapshotRef.current) return;
     // A new draft has no graph row; writing would fall through to the server's latest workflow.
     if (!hasValidGraphId()) return;
+    if (captureDraftScope() === null) return;
     if (sharedPersistRunningRef.current) return;
     sharedPersistRunningRef.current = true;
     try {
       while (sharedPersistPendingRef.current !== null) {
-        const scope = captureDraftScope();
-        if (scope === null) break;
         const pending = sharedPersistPendingRef.current;
         sharedPersistPendingRef.current = null;
+        const scope = pending.scope;
+        if (
+          pending.generation !== draftWriteGenerationRef.current ||
+          !isDraftScopeCurrent(scope) ||
+          isMigrationDraftWritePaused(scope)
+        ) {
+          break;
+        }
         // P2-4: converge a pending drag before this shared write so commitAppliedBatch's
         // `flushPending: false` (below) does not discard it.
         await flushPendingPositions();
-        if (!isDraftScopeCurrent(scope)) break;
+        if (
+          pending.generation !== draftWriteGenerationRef.current ||
+          !isDraftScopeCurrent(scope) ||
+          isMigrationDraftWritePaused(scope)
+        ) {
+          break;
+        }
         // Diff against the last server-acknowledged board (not the optimistic one) so a
         // deletion made inside the queue window still names its `removeKeys` (P1-8).
         const mutation = blackboardMutation(pending.next, lastSyncedBlackboardRef.current);
@@ -5055,15 +5629,31 @@ export function App() {
             label: pending.label,
             graphId: scope.graphId,
           });
-          if (!isDraftScopeCurrent(scope)) break;
+          if (
+            pending.generation !== draftWriteGenerationRef.current ||
+            !isDraftScopeCurrent(scope)
+          ) {
+            break;
+          }
           if (result.revision !== undefined) previewRevisionRef.current = result.revision;
           await commitAppliedBatchRef.current(result, undefined, { flushPending: false });
-          if (!isDraftScopeCurrent(scope)) break;
+          if (
+            pending.generation !== draftWriteGenerationRef.current ||
+            !isDraftScopeCurrent(scope)
+          ) {
+            break;
+          }
         } catch (cause) {
-          if (!isDraftScopeCurrent(scope)) break;
+          if (
+            pending.generation !== draftWriteGenerationRef.current ||
+            !isDraftScopeCurrent(scope)
+          ) {
+            break;
+          }
           if (cause instanceof ApiRequestError && cause.status === 409) {
             // Another writer moved the revision. Reload to adopt it and drop the stale
             // snapshot rather than replaying it onto a base it was not computed against.
+            // A paused migration draft keeps its local edits instead (reloadAfterConflict).
             await reloadAfterConflict();
             break;
           }
@@ -5074,31 +5664,73 @@ export function App() {
         // A newer edit arrived mid-write: the commit adopted the server's snapshot, which
         // predates it. Re-assert the newest optimistic value so the rail keeps showing it
         // until the next queued write lands.
-        const newer = sharedPersistPendingRef.current as {
+        type SharedPersistPending = {
           next: BlackboardSnapshot;
           label: string;
-        } | null;
-        if (newer !== null && workbenchRef.current.blackboard !== null) {
+          scope: DraftScope;
+          generation: number;
+        };
+        const newer = sharedPersistPendingRef.current as unknown as SharedPersistPending | null;
+        if (
+          newer !== null &&
+          newer.generation === draftWriteGenerationRef.current &&
+          isDraftScopeCurrent(newer.scope) &&
+          workbenchRef.current.blackboard !== null
+        ) {
           workbenchRef.current.setBlackboard(newer.next);
         }
       }
     } finally {
       sharedPersistRunningRef.current = false;
     }
-  }, [captureDraftScope, flushPendingPositions, isDraftScopeCurrent, reloadAfterConflict, reportError, hasValidGraphId]);
+  }, [
+    captureDraftScope,
+    flushPendingPositions,
+    hasValidGraphId,
+    isDraftScopeCurrent,
+    isMigrationDraftWritePaused,
+    reloadAfterConflict,
+    reportError,
+  ]);
 
   /**
    * Persist one manual shared-settings snapshot immediately (non-dry-run). Coalesces with any
    * write still in flight via {@link flushSharedPersist}; never opens the AI preview sheet.
+   *
+   * R1 Standards P1-1: a debounced caller passes the graph+epoch+generation captured when the
+   * edit happened, so a switch or discarded queue turns the late flush into a no-op.
    */
   const persistSharedSettings = useCallback(
-    (next: BlackboardSnapshot, label: string): void => {
+    (
+      next: BlackboardSnapshot,
+      label: string,
+      boundScope?: DraftScope,
+      boundGeneration?: number,
+    ): void => {
       if (viewingSnapshotRef.current) return;
       if (!hasValidGraphId()) return;
-      sharedPersistPendingRef.current = { next, label };
+      const scope = boundScope ?? captureDraftScope();
+      if (scope === null) return;
+      const generation = boundGeneration ?? draftWriteGenerationRef.current;
+      if (
+        generation !== draftWriteGenerationRef.current ||
+        !isDraftScopeCurrent(scope) ||
+        isDraftSwitchLoading(scope) ||
+        isMigrationDraftWritePaused(scope)
+      ) {
+        return;
+      }
+      sharedPersistPendingRef.current = { next, label, scope, generation };
       void flushSharedPersist();
     },
-    [flushSharedPersist, hasValidGraphId],
+    [
+      captureDraftScope,
+      flushSharedPersist,
+      hasValidGraphId,
+      isDraftScopeCurrent,
+      isDraftSwitchLoading,
+      isMigrationDraftWritePaused,
+    ],
   );
 
   const handleUndo = useCallback(async () => {
@@ -5814,6 +6446,8 @@ export function App() {
     (positions: CanvasPositions) => {
       if (viewingSnapshotRef.current) return;
       if (!hasValidGraphId()) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
       // P2-7: an auto-tidy owns the layout until it settles; ignore the Canvas's initial
       // reports (including the post-mount `autoRelax`) rather than start a redundant PUT.
       if (autoTidyingRef.current) return;
@@ -5823,6 +6457,8 @@ export function App() {
         autoRelaxGuardRef.current = false;
         if (positionsUnchanged(positions, workbenchRef.current.positions)) return;
       }
+      const pauseExternalSync = pauseMigrationDraftForExternalSync(scope);
+      draftEditEpochRef.current += 1;
       // Issue #120 §2: while a preview or #82 hold is active, layout edits stay in memory.
       // Never touch workbench positions, never start the 500ms debounce, never PUT.
       if (previewActiveRef.current) {
@@ -5840,14 +6476,35 @@ export function App() {
         return;
       }
       workbench.setPositions(positions);
-      pendingPositionsRef.current = positions;
+      // R1 P1-1 / R3 P1-2: while an external draft update owns this dirty draft, keep the
+      // local drag in memory but do not arm a write against the now-stale server revision.
+      if (pauseExternalSync || isMigrationDraftWritePaused(scope)) return;
+      // Standards P1-1: bind the delayed writer to the graph+epoch+write generation active
+      // when the drag happened; switching graph or discarding the queue makes it a no-op.
+      const entry = {
+        positions,
+        scope,
+        generation: draftWriteGenerationRef.current,
+      };
+      pendingPositionsRef.current = entry;
       if (positionsTimer.current !== null) clearTimeout(positionsTimer.current);
       positionsTimer.current = setTimeout(() => {
+        positionsTimer.current = null;
+        if (pendingPositionsRef.current !== entry) return;
         pendingPositionsRef.current = null;
-        void flushPositions(positions);
+        void flushPositions(entry.positions, entry.scope, entry.generation);
       }, POSITIONS_DEBOUNCE_MS);
     },
-    [flushPositions, hasValidGraphId, updateLayoutHold, updatePreviewLayout, workbench],
+    [
+      captureDraftScope,
+      flushPositions,
+      hasValidGraphId,
+      isMigrationDraftWritePaused,
+      pauseMigrationDraftForExternalSync,
+      updateLayoutHold,
+      updatePreviewLayout,
+      workbench,
+    ],
   );
 
   /*
@@ -5865,17 +6522,28 @@ export function App() {
         clearTimeout(blackboardTimer.current);
         blackboardTimer.current = null;
       }
-      if (pendingBlackboardRef.current !== null) {
-        persistSharedSettings(pendingBlackboardRef.current, '编辑共享设定');
-        pendingBlackboardRef.current = null;
+      const pendingBlackboard = pendingBlackboardRef.current;
+      pendingBlackboardRef.current = null;
+      if (pendingBlackboard !== null) {
+        persistSharedSettings(
+          pendingBlackboard.next,
+          '编辑共享设定',
+          pendingBlackboard.scope,
+          pendingBlackboard.generation,
+        );
       }
       if (positionsTimer.current !== null) {
         clearTimeout(positionsTimer.current);
         positionsTimer.current = null;
       }
-      if (pendingPositionsRef.current !== null) {
-        void flushPositions(pendingPositionsRef.current);
-        pendingPositionsRef.current = null;
+      const pendingPositions = pendingPositionsRef.current;
+      pendingPositionsRef.current = null;
+      if (pendingPositions !== null) {
+        void flushPositions(
+          pendingPositions.positions,
+          pendingPositions.scope,
+          pendingPositions.generation,
+        );
       }
     };
     const onVisibility = (): void => {
@@ -6128,7 +6796,13 @@ export function App() {
    * and adopt the result. A draft that already carries every coordinate is returned as-is.
    */
   const autoTidyMissingPositions = useCallback(
-    async (state: WorkbenchState, scope: DraftScope): Promise<WorkbenchState | null> => {
+    async (
+      state: WorkbenchState,
+      scope: DraftScope,
+      guard?: () => boolean,
+    ): Promise<WorkbenchState | null> => {
+      const canApply = (): boolean =>
+        isDraftScopeCurrent(scope) && (guard === undefined || guard());
       const targetGraph = state.graph;
       if (targetGraph.nodes.length === 0) return state;
       const missing = targetGraph.nodes.some(
@@ -6142,7 +6816,7 @@ export function App() {
           sizeRuntimesFor(targetGraph),
         );
         const laid = relaxOverlaps(await layoutGraph(targetGraph, { nodeSizes }), { nodeSizes });
-        if (!isDraftScopeCurrent(scope)) return null;
+        if (!canApply()) return null;
         const saved = await saveWorkbench({
           graph: targetGraph,
           blackboard: state.blackboard,
@@ -6151,7 +6825,7 @@ export function App() {
           pushUndo: false,
           graphId: scope.graphId,
         });
-        if (!isDraftScopeCurrent(scope)) return null;
+        if (!canApply()) return null;
         previewRevisionRef.current = saved.revision;
         workbenchRef.current.replace(
           targetGraph,
@@ -6171,7 +6845,7 @@ export function App() {
           canRedo: saved.canRedo,
         };
       } catch {
-        if (!isDraftScopeCurrent(scope)) return null;
+        if (!canApply()) return null;
         // Best-effort: keep the loaded draft usable even if the layout write failed.
         return state;
       }
@@ -6672,33 +7346,227 @@ export function App() {
     updatePreviewLayout,
   ]);
 
+  /** Capture the current real committed draft for a switch rollback (never a temp empty shell). */
+  const captureCommittedRollback = useCallback((): CommittedDraftRollback => {
+    const draft = workbenchRef.current;
+    const state: WorkbenchState | null =
+      draft.graph !== null && draft.blackboard !== null
+        ? {
+            graph: draft.graph,
+            blackboard: draft.blackboard,
+            positions: draft.positions,
+            revision: revisionForRollbackSnapshot(draft),
+            canUndo: draft.canUndo,
+            canRedo: draft.canRedo,
+          }
+        : null;
+    return {
+      graphId: activeGraphIdRef.current,
+      url: window.location.href,
+      newDraft: newDraftRef.current,
+      state,
+      dirty: draft.dirty,
+      runId: selectedRunIdRef.current,
+      pause:
+        migrationDraftPauseRef.current === null ? null : { ...migrationDraftPauseRef.current },
+      notice: migrationDraftNotice === null ? null : { ...migrationDraftNotice },
+    };
+  }, [migrationDraftNotice]);
+
+  /** Consume a switch-exhausted update after unlock through the normal guarded draft reload. */
+  const consumePendingSwitchDraftReload = useCallback((): void => {
+    const pending = pendingSwitchDraftReloadRef.current;
+    if (pending === null) return;
+    // A stale finally must never clear a newer switch's pending record, and a locked shell is
+    // not ready to reload; wait for the owner unlock before consuming (R5 P1-A).
+    if (!appMountedRef.current || draftSwitchScopeRef.current !== null) return;
+    if (activeGraphIdRef.current !== pending.graphId) return;
+    const scope = captureDraftScope();
+    if (scope === null || scope.graphId !== pending.graphId) return;
+    const latestSeq = migrationDraftEventSeqRef.current[scope.graphId] ?? pending.seq;
+    if (latestSeq < pending.seq) return;
+    const title = pending.title;
+    pendingSwitchDraftReloadRef.current = null;
+    const sessionEpoch = migrationSessionEpochRef.current;
+    const sessionKey = migrationSessionKeyRef.current;
+    // Reuse the exact external-sync token barrier as draft_updated: the first local edit while
+    // this post-unlock reload is in flight immediately pauses writes and keeps the local value.
+    const token = ++migrationExternalSyncSeqRef.current;
+    migrationExternalSyncRef.current = {
+      graphId: scope.graphId,
+      epoch: scope.epoch,
+      token,
+      title,
+    };
+    const guard = (): boolean =>
+      appMountedRef.current &&
+      draftSwitchScopeRef.current === null &&
+      isDraftScopeCurrent(scope) &&
+      sessionEpoch === migrationSessionEpochRef.current &&
+      sessionKey === migrationSessionKeyRef.current &&
+      (migrationDraftEventSeqRef.current[scope.graphId] ?? pending.seq) === latestSeq;
+    const release = (): void => {
+      const currentSync = migrationExternalSyncRef.current;
+      if (currentSync?.token === token) migrationExternalSyncRef.current = null;
+    };
+    void (async () => {
+      try {
+        await migrationDraftReloadRef.current?.(scope.graphId, title, { guard });
+      } catch {
+        // migrationDraftReload renders its own error; this helper only owns the barrier token.
+      } finally {
+        release();
+      }
+    })();
+  }, [captureDraftScope, isDraftScopeCurrent]);
+
   /** Switch the canvas to another workflow, reloading draft, runs and approvals together. */
   const switchWorkflow = useCallback(
     async (graphId: string) => {
       // Close the build overlay but let the background job keep running: switching away is how
       // the operator inspects another workflow while the 2B badge tracks the build.
       setBuildJob(null);
+      const switchingFromTempShell = draftSwitchScopeRef.current !== null;
+      const committedRollback =
+        switchingFromTempShell && lastCommittedRollbackRef.current !== null
+          ? lastCommittedRollbackRef.current
+          : captureCommittedRollback();
+      if (!switchingFromTempShell) lastCommittedRollbackRef.current = committedRollback;
+      const {
+        graphId: previousGraphId,
+        url: previousUrl,
+        newDraft: previousNewDraft,
+        state: previousState,
+        dirty: previousDirty,
+        runId: previousRunId,
+        pause: previousPause,
+        notice: previousNotice,
+      } = committedRollback;
       exitNewDraft();
       chooseGraphId(graphId);
       setSelectedRunId(null);
+      selectedRunIdRef.current = null;
       setSelectedNodeId(null);
       setSelectedEdgeId(null);
       setDrawerTab(null);
-      const scope = captureDraftScope();
-      if (scope === null) return;
+      const scope = captureDraftScope({ allowSwitching: true });
+      if (scope === null) return false;
+      const switchToken = beginDraftSwitch(scope);
+      const isSwitchOwner = (): boolean =>
+        appMountedRef.current &&
+        draftSwitchScopeRef.current?.token === switchToken &&
+        isDraftScopeCurrent(scope);
+      // Do not leave B's URL/write scope editing A's previous draft while the GET is in flight.
+      workbenchRef.current.replace(
+        emptyLocalGraph(graphId),
+        emptyLocalBlackboard(),
+        false,
+        false,
+        {},
+      );
+      previewRevisionRef.current = 0;
+      dispatch(resetPreviewFromWorkbench({ revision: 0, canUndo: false, canRedo: false }));
+      const restorePrevious = (): void => {
+        if (!isSwitchOwner()) return;
+        if (previousNewDraft) {
+          draftEpochRef.current += 1;
+          newDraftRef.current = true;
+          setNewDraft(true);
+          activeGraphIdRef.current = null;
+          setActiveGraphId(null);
+        } else if (previousGraphId !== null) {
+          chooseGraphId(previousGraphId);
+        } else {
+          activeGraphIdRef.current = null;
+          setActiveGraphId(null);
+        }
+        window.history.replaceState(null, '', previousUrl);
+        viewMode.syncFromUrl();
+        setSelectedRunId(previousRunId);
+        selectedRunIdRef.current = previousRunId;
+        if (previousState !== null) {
+          applyWorkbenchSnapshot(previousState);
+          if (previousDirty) workbenchRef.current.setPositions(previousState.positions);
+          dispatch(resetPreviewFromWorkbench(previousState));
+        }
+        if (previousPause !== null && previousGraphId !== null) {
+          migrationDraftPauseRef.current = {
+            graphId: previousGraphId,
+            epoch: draftEpochRef.current,
+          };
+          if (previousNotice !== null) setMigrationDraftNotice(previousNotice);
+        }
+        lastCommittedRollbackRef.current = null;
+      };
       try {
+        let seqAtReadStart = migrationDraftEventSeqRef.current[graphId] ?? 0;
+        let refetchCount = 0;
+        let state: WorkbenchState;
+        while (true) {
+          state = await getWorkbench(graphId);
+          if (!isSwitchOwner()) return false;
+          if (state.graph.graphId !== graphId) {
+            const owned = isSwitchOwner();
+            if (!owned) return false;
+            restorePrevious();
+            if (owned && appMountedRef.current && draftSwitchScopeRef.current?.token === switchToken) {
+              reportError(new Error('工作流草稿与请求的工作流不匹配'));
+            }
+            return false;
+          }
+          const currentSeq = migrationDraftEventSeqRef.current[graphId] ?? 0;
+          if (currentSeq > seqAtReadStart && refetchCount < 2) {
+            refetchCount += 1;
+            seqAtReadStart = currentSeq;
+            continue;
+          }
+          if (currentSeq > seqAtReadStart) {
+            const update = migrationDraftUpdateInfoRef.current[graphId];
+            pendingSwitchDraftReloadRef.current = {
+              graphId,
+              title: update?.title ?? graphId,
+              seq: currentSeq,
+            };
+          }
+          break;
+        }
+        if (!isSwitchOwner()) return false;
+        applyWorkbenchSnapshot(state);
         // Reset the preview machine to the freshly loaded draft. Without this, switching to
         // another workflow left `preview.revision` at the old graph's number, so the next
         // agent turn or edit carried a stale base and the server answered 409.
-        const state = await workbench.reload();
-        if (!isDraftScopeCurrent(scope)) return;
         dispatch(resetPreviewFromWorkbench(state));
+        lastCommittedRollbackRef.current = null;
+        migrationDraftPauseRef.current = null;
+        setMigrationDraftNotice(null);
+        return true;
       } catch (cause) {
-        if (!isDraftScopeCurrent(scope)) return;
-        reportError(cause);
+        const owned = isSwitchOwner();
+        if (!owned) return false;
+        restorePrevious();
+        if (owned && appMountedRef.current && draftSwitchScopeRef.current?.token === switchToken) {
+          reportError(cause);
+        }
+        return false;
+      } finally {
+        endDraftSwitch(scope, switchToken);
+        consumePendingSwitchDraftReload();
       }
     },
-    [captureDraftScope, exitNewDraft, isDraftScopeCurrent, reportError, workbench],
+    [
+      applyWorkbenchSnapshot,
+      beginDraftSwitch,
+      captureCommittedRollback,
+      captureDraftScope,
+      chooseGraphId,
+      consumePendingSwitchDraftReload,
+      endDraftSwitch,
+      exitNewDraft,
+      isDraftScopeCurrent,
+      migrationDraftNotice,
+      reportError,
+      viewMode,
+    ],
   );
   switchWorkflowRef.current = switchWorkflow;
 
@@ -6797,8 +7665,10 @@ export function App() {
     }
   }, [adoptRecoveredWorkbench, captureDraftScope, chooseGraphId, defaultGraphId, exitNewDraft, isDraftScopeCurrent, reportError, workbench]);
 
-  const refreshWorkflows = useCallback(async () => {
+  const refreshWorkflows = useCallback(async (guard?: () => boolean) => {
     const result = await listWorkflows();
+    if (!appMountedRef.current) return result;
+    if (guard !== undefined && !guard()) return result;
     setWorkflows(result.workflows);
     return result;
   }, []);
@@ -7750,7 +8620,10 @@ export function App() {
           };
         }
         if (!isDraftScopeCurrent(scope)) return;
+        const pauseExternalSync = pauseMigrationDraftForExternalSync(scope);
+        draftEditEpochRef.current += 1;
         workbench.setBlackboard(next);
+        if (pauseExternalSync) return;
         // A manual upload is a real write, not an AI proposal: persist it immediately so it
         // survives a refresh instead of waiting on a preview sheet the operator must apply.
         persistSharedSettings(next, '上传共享素材');
@@ -7759,7 +8632,15 @@ export function App() {
         reportError(cause);
       }
     },
-    [blackboard, captureDraftScope, isDraftScopeCurrent, persistSharedSettings, reportError, workbench],
+    [
+      blackboard,
+      captureDraftScope,
+      isDraftScopeCurrent,
+      pauseMigrationDraftForExternalSync,
+      persistSharedSettings,
+      reportError,
+      workbench,
+    ],
   );
 
   /** Reveal one sensitive parameter's plaintext for the transient eye toggle (never cached). */
@@ -7814,7 +8695,10 @@ export function App() {
           filled: saved.filled,
         };
         const next: BlackboardSnapshot = { ...current, entries, params, secretRefs };
+        const pauseExternalSync = pauseMigrationDraftForExternalSync(scope);
+        draftEditEpochRef.current += 1;
         workbench.setBlackboard(next);
+        if (pauseExternalSync) return;
         // The `secretRefs` pointer rides the whole-draft save, not a `setBlackboard` mutation:
         // the mutation fold preserves existing refs but cannot introduce a new/renamed one, so
         // `PUT /workbench` is the path that persists the vault pointer alongside the metadata.
@@ -7843,7 +8727,17 @@ export function App() {
         reportError(cause);
       }
     },
-    [blackboard, captureDraftScope, graph, isDraftScopeCurrent, preview.revision, reloadAfterConflict, reportError, workbench],
+    [
+      blackboard,
+      captureDraftScope,
+      graph,
+      isDraftScopeCurrent,
+      pauseMigrationDraftForExternalSync,
+      preview.revision,
+      reloadAfterConflict,
+      reportError,
+      workbench,
+    ],
   );
 
   /**
@@ -7870,7 +8764,10 @@ export function App() {
       try {
         const current = normalizeBlackboard(workbench.blackboard ?? base);
         const next = withRenamedSecret(current, { oldKey, newKey, vaultId });
+        const pauseExternalSync = pauseMigrationDraftForExternalSync(scope);
+        draftEditEpochRef.current += 1;
         workbench.setBlackboard(next);
+        if (pauseExternalSync) return;
         await saveWorkbench({
           graph,
           blackboard: next,
@@ -7896,7 +8793,17 @@ export function App() {
         reportError(cause);
       }
     },
-    [blackboard, captureDraftScope, graph, isDraftScopeCurrent, preview.revision, reloadAfterConflict, reportError, workbench],
+    [
+      blackboard,
+      captureDraftScope,
+      graph,
+      isDraftScopeCurrent,
+      pauseMigrationDraftForExternalSync,
+      preview.revision,
+      reloadAfterConflict,
+      reportError,
+      workbench,
+    ],
   );
 
   /**
@@ -8344,11 +9251,1227 @@ export function App() {
     try {
       const pending = await listPendingApprovals(scope.graphId);
       if (!isDraftScopeCurrent(scope)) return;
-      setPendingApprovals(pending.approvals.filter((entry) => !isHiddenSuspendedInterruption(entry)));
+      setPendingApprovals(
+        pending.approvals.filter((entry) => !isHiddenSuspendedInterruption(entry)),
+      );
     } catch {
       // A transient poll failure is not worth a toast; the poll retries on its own.
     }
   }, [captureDraftScope, isDraftScopeCurrent]);
+
+  /* ------------------------------------------------------------------ *
+   * Issue #206: migrate from external assistant (desktop local channel)
+   * ------------------------------------------------------------------ */
+
+  const streamsRef = useRef(streams);
+  streamsRef.current = streams;
+  /** Which run produced `streams`, so a notification never reads another run's checkpoint. */
+  const streamsRunIdRef = useRef<string | null>(null);
+  streamsRunIdRef.current = canvasRun?.runId ?? null;
+  const pendingApprovalsRef = useRef(pendingApprovals);
+  pendingApprovalsRef.current = pendingApprovals;
+
+  /** Refresh pending/ready secret rows from the existing operator environment API. */
+  const refreshMigrationSecretsNow = useCallback(async (): Promise<void> => {
+    const status = migrationStatusRef.current;
+    if (status?.enabled !== true) return;
+    const sessionEpoch = migrationSessionEpochRef.current;
+    const sessionKey = migrationSessionKeyRef.current;
+    const seq = ++migrationSecretsReqSeqRef.current;
+    const isCurrent = (): boolean =>
+      appMountedRef.current &&
+      seq === migrationSecretsReqSeqRef.current &&
+      sessionEpoch === migrationSessionEpochRef.current &&
+      sessionKey === migrationSessionKeyRef.current &&
+      migrationStatusRef.current?.enabled === true;
+    let variables: EnvironmentVariableMeta[];
+    try {
+      const response = await listEnvironmentVariables();
+      variables = response.variables;
+    } catch {
+      if (!isCurrent()) return;
+      // Keep the last rows on screen; a gentle inline notice tells the operator to retry.
+      setMigrationSecretsWarning('密钥列表刷新失败，当前显示上次结果，请稍后重试。');
+      return;
+    }
+    if (!isCurrent()) return;
+    const currentStatus = migrationStatusRef.current;
+    if (currentStatus?.enabled !== true) return;
+    const importedKeys = new Set(importedMigrationKeysRef.current);
+    for (const item of currentStatus.recentActivities ?? []) {
+      if (item.kind !== 'secret_imported') continue;
+      const match = /^已盲导入敏感变量\s+(.+)$/u.exec(item.message);
+      if (match?.[1] !== undefined) importedKeys.add(match[1].trim());
+    }
+    const byKey = new Map(variables.map((variable) => [variable.key, variable]));
+    // The latest metadata is authoritative: a key whose placeholder is still pending or
+    // unfilled must surface as pending even if an older import activity marked it ready.
+    for (const key of Array.from(importedKeys)) {
+      const variable = byKey.get(key);
+      if (variable === undefined) {
+        // A full successful list no longer contains this key: it was deleted server-side, so
+        // do not keep claiming it is ready (activity timeline history remains untouched).
+        importedKeys.delete(key);
+        importedMigrationKeysRef.current.delete(key);
+      } else if (variable.status === 'pending' || !variable.filled) {
+        importedKeys.delete(key);
+        importedMigrationKeysRef.current.delete(key);
+      }
+    }
+    const pending: MigrationSecretRow[] = variables
+      .filter(
+        (variable) =>
+          !importedKeys.has(variable.key) &&
+          isMigrationRelevantPendingSecret(variable, currentStatus),
+      )
+      .map((variable) => {
+        const graphId = migrationMatchingWorkflowId(variable, currentStatus);
+        return {
+          key: variable.key,
+          status: 'pending',
+          ...(variable.description === undefined ? {} : { description: variable.description }),
+          version: variable.version,
+          ...(graphId === undefined ? {} : { graphId }),
+        };
+      });
+    const ready: MigrationSecretRow[] = Array.from(importedKeys).flatMap((key) => {
+      const variable = byKey.get(key);
+      if (variable === undefined) return [];
+      const graphId = migrationMatchingWorkflowId(variable, currentStatus);
+      return [
+        {
+          key,
+          status: 'ready' as const,
+          ...(variable.description === undefined ? {} : { description: variable.description }),
+          version: variable.version,
+          ...(graphId === undefined ? {} : { graphId }),
+        },
+      ];
+    });
+    setMigrationPendingSecrets(pending);
+    setMigrationReadySecrets(ready);
+    setMigrationSecretsWarning(null);
+  }, []);
+
+  const refreshMigrationSecrets = useCallback(async (): Promise<void> => {
+    if (migrationStatusRef.current?.enabled !== true) return;
+    migrationSecretsInFlightRef.current += 1;
+    try {
+      await refreshMigrationSecretsNow();
+    } finally {
+      migrationSecretsInFlightRef.current -= 1;
+    }
+  }, [refreshMigrationSecretsNow]);
+
+  const refreshMigrationStatus = useCallback(async (): Promise<MigrationChannelStatus | null> => {
+    if (!migrationCapable) return null;
+    const epoch = migrationSessionEpochRef.current;
+    const seq = ++migrationStatusReqSeqRef.current;
+    try {
+      const status = await getMigrationChannelStatus();
+      if (
+        !appMountedRef.current ||
+        seq !== migrationStatusReqSeqRef.current ||
+        epoch !== migrationSessionEpochRef.current
+      ) {
+        return null;
+      }
+      if (status !== null && status !== undefined) {
+        applyMigrationStatus(status);
+        return status;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }, [applyMigrationStatus, migrationCapable]);
+
+  const refreshMigrationRuns = useCallback(async (): Promise<void> => {
+    const graphId = activeGraphIdRef.current;
+    if (graphId === null) return;
+    const scope = captureDraftScope();
+    const sessionEpoch = migrationSessionEpochRef.current;
+    const sessionKey = migrationSessionKeyRef.current;
+    const seq = ++migrationRunsReqSeqRef.current;
+    const isCurrent = (): boolean =>
+      appMountedRef.current &&
+      seq === migrationRunsReqSeqRef.current &&
+      sessionEpoch === migrationSessionEpochRef.current &&
+      sessionKey === migrationSessionKeyRef.current &&
+      (scope === null || isDraftScopeCurrent(scope));
+    try {
+      const page = await listRuns({ graphId });
+      if (!isCurrent()) return;
+      setRuns(page.runs);
+      setRunHistory(page.runs);
+      setRunCursor(page.nextCursor ?? null);
+    } catch {
+      if (!isCurrent()) return;
+      // A transient run-list refresh failure must not disrupt the canvas.
+    }
+    if (!isCurrent()) return;
+    void refreshRun();
+    void refreshPendingApprovals();
+  }, [captureDraftScope, isDraftScopeCurrent, refreshPendingApprovals, refreshRun]);
+
+  const migrationDraftReload = useCallback(
+    async (
+      graphId: string,
+      title: string,
+      options?: { manual?: boolean; guard?: () => boolean },
+    ): Promise<boolean> => {
+      const scope = captureDraftScope();
+      if (scope === null || scope.graphId !== graphId) return false;
+      const manual = options?.manual === true;
+      const guard = options?.guard;
+      const startedEditEpoch = draftEditEpochRef.current;
+      const sessionEpoch = migrationSessionEpochRef.current;
+      const sessionKey = migrationSessionKeyRef.current;
+      if (!manual && isMigrationDraftWritePaused(scope)) return false;
+      const isCurrent = (): boolean =>
+        appMountedRef.current &&
+        isDraftScopeCurrent(scope) &&
+        sessionEpoch === migrationSessionEpochRef.current &&
+        sessionKey === migrationSessionKeyRef.current &&
+        (guard === undefined || guard());
+      setAutoTidying(true);
+      try {
+        const state = await getWorkbench(graphId);
+        if (!isCurrent()) return false;
+        if (state.graph.graphId !== graphId) return false;
+        if (!manual && isMigrationDraftWritePaused(scope)) return false;
+        const currentDraft = workbenchRef.current;
+        if (currentDraft.graph?.graphId !== graphId || currentDraft.blackboard === null) {
+          return false;
+        }
+        const editChanged = draftEditEpochRef.current !== startedEditEpoch;
+        if (editChanged || (!manual && currentDraft.dirty)) {
+          pauseMigrationDraftWrites(scope, title);
+          return false;
+        }
+        const layoutGuard = (): boolean =>
+          isCurrent() &&
+          draftEditEpochRef.current === startedEditEpoch &&
+          (manual || !isMigrationDraftWritePaused(scope));
+        const prepared = await autoTidyMissingPositions(state, scope, layoutGuard);
+        if (prepared === null) {
+          if (
+            isCurrent() &&
+            (draftEditEpochRef.current !== startedEditEpoch || workbenchRef.current.dirty)
+          ) {
+            pauseMigrationDraftWrites(scope, title);
+          }
+          return false;
+        }
+        if (!isCurrent() || draftEditEpochRef.current !== startedEditEpoch) {
+          if (isCurrent() && workbenchRef.current.dirty) {
+            pauseMigrationDraftWrites(scope, title);
+          }
+          return false;
+        }
+        applyWorkbenchSnapshot(prepared);
+        dispatch(resetPreviewFromWorkbench(prepared));
+        setMigrationDraftNotice(null);
+        migrationDraftPauseRef.current = null;
+        setToast(`已同步外部助手更新的工作流「${title}」`);
+        return true;
+      } catch (cause) {
+        if (!isCurrent()) return false;
+        reportError(cause);
+        return false;
+      } finally {
+        if (appMountedRef.current) setAutoTidying(false);
+      }
+    },
+    [
+      applyWorkbenchSnapshot,
+      autoTidyMissingPositions,
+      captureDraftScope,
+      dispatch,
+      isDraftScopeCurrent,
+      isMigrationDraftWritePaused,
+      pauseMigrationDraftWrites,
+      reportError,
+    ],
+  );
+
+  migrationDraftReloadRef.current = migrationDraftReload;
+
+  const migrationSwitchWorkflow = useCallback(
+    async (graphId: string, title: string, guard?: () => boolean): Promise<boolean> => {
+      if (guard !== undefined && !guard()) return false;
+      const switchingFromTempShell = draftSwitchScopeRef.current !== null;
+      const committedRollback =
+        switchingFromTempShell && lastCommittedRollbackRef.current !== null
+          ? lastCommittedRollbackRef.current
+          : captureCommittedRollback();
+      if (!switchingFromTempShell) lastCommittedRollbackRef.current = committedRollback;
+      const {
+        graphId: previousGraphId,
+        url: previousUrl,
+        newDraft: previousNewDraft,
+        state: previousState,
+        dirty: previousDirty,
+        runId: previousRunId,
+        pause: previousPause,
+        notice: previousNotice,
+      } = committedRollback;
+      setBuildJob(null);
+      exitNewDraft();
+      chooseGraphId(graphId);
+      setSelectedRunId(null);
+      selectedRunIdRef.current = null;
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      setDrawerTab(null);
+      setAgentPanelOpen(false);
+      setReviewConsoleNodeId(null);
+      setLoginDrawer(null);
+      setLocalAccessDialog(null);
+      setSensitiveActionDialog(null);
+      setLiveWatch(null);
+      setPendingApprovals([]);
+      setSnapshotGraph(null);
+      setSnapshotVersion(null);
+      setSnapshotRunId(null);
+      setVerifiedHistoryRunId(null);
+      const scope = captureDraftScope({ allowSwitching: true });
+      if (scope === null) return false;
+      const switchToken = beginDraftSwitch(scope);
+      const sessionEpoch = migrationSessionEpochRef.current;
+      const sessionKey = migrationSessionKeyRef.current;
+      const ownsTempShell = (): boolean =>
+        appMountedRef.current &&
+        draftSwitchScopeRef.current?.token === switchToken &&
+        isDraftScopeCurrent(scope);
+      const canAdoptMigrationResult = (): boolean =>
+        ownsTempShell() &&
+        sessionEpoch === migrationSessionEpochRef.current &&
+        sessionKey === migrationSessionKeyRef.current &&
+        (guard === undefined || guard());
+      // P2-6: keep the shell and migration drawer mounted during the fetch, but swap the
+      // canvas to an empty local shell first so the previous graph cannot be edited while
+      // the next workflow is loading.
+      workbenchRef.current.replace(
+        emptyLocalGraph(graphId),
+        emptyLocalBlackboard(),
+        false,
+        false,
+        {},
+      );
+      previewRevisionRef.current = 0;
+      dispatch(resetPreviewFromWorkbench({ revision: 0, canUndo: false, canRedo: false }));
+      const startedEditEpoch = draftEditEpochRef.current;
+      const restorePrevious = (): void => {
+        // Never touch the URL or draft after unmount, and never roll back a newer choice:
+        // only the switch token/scope still owning the temporary shell is required. Session or
+        // event-guard loss must still roll back silently before unlock (R5 P1-B).
+        if (!ownsTempShell()) return;
+        if (previousNewDraft) {
+          draftEpochRef.current += 1;
+          newDraftRef.current = true;
+          setNewDraft(true);
+          activeGraphIdRef.current = null;
+          setActiveGraphId(null);
+        } else if (previousGraphId !== null) {
+          chooseGraphId(previousGraphId);
+        } else {
+          activeGraphIdRef.current = null;
+          setActiveGraphId(null);
+        }
+        window.history.replaceState(null, '', previousUrl);
+        viewMode.syncFromUrl();
+        setSelectedRunId(previousRunId);
+        selectedRunIdRef.current = previousRunId;
+        setSelectedNodeId(null);
+        setSelectedEdgeId(null);
+        setDrawerTab(null);
+        if (previousState !== null) {
+          applyWorkbenchSnapshot(previousState);
+          if (previousDirty) workbenchRef.current.setPositions(previousState.positions);
+          dispatch(resetPreviewFromWorkbench(previousState));
+        }
+        if (previousPause !== null && previousGraphId !== null) {
+          migrationDraftPauseRef.current = {
+            graphId: previousGraphId,
+            epoch: draftEpochRef.current,
+          };
+          if (previousNotice !== null) setMigrationDraftNotice(previousNotice);
+        }
+        lastCommittedRollbackRef.current = null;
+        setFitViewKey((value) => value + 1);
+      };
+      setAutoTidying(true);
+      try {
+        let seqAtReadStart = migrationDraftEventSeqRef.current[graphId] ?? 0;
+        let refetchCount = 0;
+        while (true) {
+          const state = await getWorkbench(graphId);
+          if (!canAdoptMigrationResult()) return false;
+          if (state.graph.graphId !== graphId) {
+            restorePrevious();
+            return false;
+          }
+          const afterGetSeq = migrationDraftEventSeqRef.current[graphId] ?? 0;
+          if (afterGetSeq > seqAtReadStart && refetchCount < 2) {
+            refetchCount += 1;
+            seqAtReadStart = afterGetSeq;
+            continue;
+          }
+          if (afterGetSeq > seqAtReadStart) {
+            const update = migrationDraftUpdateInfoRef.current[graphId];
+            pendingSwitchDraftReloadRef.current = {
+              graphId,
+              title: update?.title ?? title,
+              seq: afterGetSeq,
+            };
+          }
+          const layoutGuard = (): boolean =>
+            canAdoptMigrationResult() &&
+            draftEditEpochRef.current === startedEditEpoch &&
+            !isMigrationDraftWritePaused(scope);
+          const prepared = await autoTidyMissingPositions(state, scope, layoutGuard);
+          if (!canAdoptMigrationResult()) return false;
+          if (prepared === null || draftEditEpochRef.current !== startedEditEpoch) {
+            if (!canAdoptMigrationResult()) return false;
+            restorePrevious();
+            return false;
+          }
+          const afterLayoutSeq = migrationDraftEventSeqRef.current[graphId] ?? 0;
+          if (afterLayoutSeq > seqAtReadStart && refetchCount < 2) {
+            refetchCount += 1;
+            seqAtReadStart = afterLayoutSeq;
+            continue;
+          }
+          if (afterLayoutSeq > seqAtReadStart) {
+            const update = migrationDraftUpdateInfoRef.current[graphId];
+            pendingSwitchDraftReloadRef.current = {
+              graphId,
+              title: update?.title ?? title,
+              seq: afterLayoutSeq,
+            };
+          }
+          if (!canAdoptMigrationResult()) return false;
+          applyWorkbenchSnapshot(prepared);
+          dispatch(resetPreviewFromWorkbench(prepared));
+          lastCommittedRollbackRef.current = null;
+          migrationDraftPauseRef.current = null;
+          setMigrationDraftNotice(null);
+          setFitViewKey((value) => value + 1);
+          setToast(`已切换到外部助手迁移的工作流「${title}」`);
+          return true;
+        }
+      } catch (cause) {
+        const owned = canAdoptMigrationResult();
+        if (!owned) return false;
+        restorePrevious();
+        if (
+          owned &&
+          appMountedRef.current &&
+          draftSwitchScopeRef.current?.token === switchToken &&
+          sessionEpoch === migrationSessionEpochRef.current &&
+          sessionKey === migrationSessionKeyRef.current &&
+          (guard === undefined || guard())
+        ) {
+          reportError(cause);
+        }
+        return false;
+      } finally {
+        // Losing the migration session/event guard still owns the temporary shell: roll back to
+        // the last real committed snapshot silently before releasing the lock (R5 P1-B).
+        if (ownsTempShell() && !canAdoptMigrationResult()) {
+          restorePrevious();
+        }
+        endDraftSwitch(scope, switchToken);
+        if (appMountedRef.current) setAutoTidying(false);
+        consumePendingSwitchDraftReload();
+      }
+    },
+    [
+      applyWorkbenchSnapshot,
+      autoTidyMissingPositions,
+      beginDraftSwitch,
+      captureCommittedRollback,
+      captureDraftScope,
+      chooseGraphId,
+      consumePendingSwitchDraftReload,
+      dispatch,
+      endDraftSwitch,
+      exitNewDraft,
+      isDraftScopeCurrent,
+      isMigrationDraftWritePaused,
+      pauseMigrationDraftWrites,
+      reportError,
+      viewMode,
+    ],
+  );
+
+  const handleStartMigrationChannel = useCallback(async (): Promise<void> => {
+    if (!migrationCapable) {
+      const message = '当前环境不支持本机迁移通道，请使用桌面端。';
+      setMigrationError(message);
+      throw new Error(message);
+    }
+    const actionSeq = ++migrationActionSeqRef.current;
+    setMigrationBusy(true);
+    setMigrationError(null);
+    try {
+      const result = await startMigrationChannel({ mode: 'create_only' });
+      if (!appMountedRef.current || actionSeq !== migrationActionSeqRef.current) return;
+      if (result === null || result === undefined) {
+        const message = '当前环境不支持本机迁移通道，请使用桌面端。';
+        setMigrationError(message);
+        throw new Error(message);
+      }
+      importedMigrationKeysRef.current = new Set();
+      applyMigrationStatus(result.status);
+      setMigrationGuideText(hydrateMigrationGuide(result.guideText, result.token));
+      setMigrationPendingSecrets([]);
+      setMigrationReadySecrets([]);
+      setMigrationSecretsWarning(null);
+      void refreshMigrationSecrets();
+    } catch (cause) {
+      if (appMountedRef.current && actionSeq === migrationActionSeqRef.current) {
+        const message = messageOf(cause);
+        setMigrationError(message);
+      }
+      throw cause instanceof Error ? cause : new Error(messageOf(cause));
+    } finally {
+      if (appMountedRef.current && actionSeq === migrationActionSeqRef.current) {
+        setMigrationBusy(false);
+      }
+    }
+  }, [applyMigrationStatus, migrationCapable, refreshMigrationSecrets]);
+
+  const handleStopMigrationChannel = useCallback(async (): Promise<void> => {
+    const actionSeq = ++migrationActionSeqRef.current;
+    setMigrationBusy(true);
+    setMigrationError(null);
+    try {
+      const status = await stopMigrationChannel();
+      if (!appMountedRef.current || actionSeq !== migrationActionSeqRef.current) return;
+      if (status === null || status === undefined) {
+        throw new Error('当前环境不支持关闭迁移通道。');
+      }
+      applyMigrationStatus(status);
+      setMigrationGuideText(null);
+      importedMigrationKeysRef.current = new Set();
+      setMigrationPendingSecrets([]);
+      setMigrationReadySecrets([]);
+      setMigrationSecretsWarning(null);
+      // Do not clear an unresolved dirty-draft conflict: the operator must still see the
+      // notice and choose refresh before local writes resume.
+      migrationSecretsReqSeqRef.current += 1;
+      migrationRunsReqSeqRef.current += 1;
+      pendingNotificationApprovalRef.current = null;
+    } catch (cause) {
+      if (appMountedRef.current && actionSeq === migrationActionSeqRef.current) {
+        setMigrationError(messageOf(cause));
+      }
+      throw cause;
+    } finally {
+      if (appMountedRef.current && actionSeq === migrationActionSeqRef.current) {
+        setMigrationBusy(false);
+      }
+    }
+  }, [applyMigrationStatus]);
+
+  const handleResetMigrationCircuit = useCallback(async (): Promise<void> => {
+    const actionSeq = ++migrationActionSeqRef.current;
+    const sessionEpoch = migrationSessionEpochRef.current;
+    setMigrationError(null);
+    try {
+      const status = await resetMigrationTrialCircuit();
+      if (
+        !appMountedRef.current ||
+        actionSeq !== migrationActionSeqRef.current ||
+        sessionEpoch !== migrationSessionEpochRef.current
+      ) {
+        return;
+      }
+      if (status === null || status === undefined) {
+        throw new Error('当前环境不支持重置试跑熔断。');
+      }
+      applyMigrationStatus(status);
+      void refreshMigrationSecrets();
+    } catch (cause) {
+      if (
+        appMountedRef.current &&
+        actionSeq === migrationActionSeqRef.current &&
+        sessionEpoch === migrationSessionEpochRef.current
+      ) {
+        setMigrationError(messageOf(cause));
+      }
+      throw cause;
+    }
+  }, [applyMigrationStatus, refreshMigrationSecrets]);
+
+  const handleMigrationClipboardImport = useCallback(
+    async (targetKey: string, graphId?: string) => {
+      const sessionEpoch = migrationSessionEpochRef.current;
+      const sessionKey = migrationSessionKeyRef.current;
+      const result = await importMigrationSecretFromClipboard({
+        targetKey,
+        ...(graphId === undefined ? {} : { graphId }),
+      });
+      if (result === null || result === undefined) {
+        throw new Error('当前环境不支持从剪贴板安全导入密钥。');
+      }
+      if (
+        !appMountedRef.current ||
+        sessionEpoch !== migrationSessionEpochRef.current ||
+        sessionKey !== migrationSessionKeyRef.current
+      ) {
+        return result;
+      }
+      importedMigrationKeysRef.current.add(result.targetKey);
+      void refreshMigrationStatus();
+      void refreshMigrationSecrets();
+      return result;
+    },
+    [refreshMigrationSecrets, refreshMigrationStatus],
+  );
+
+  const handleMigrationSecretSubmit = useCallback(
+    async (input: MigrationSecretSubmitInput): Promise<MigrationSecretSubmitResult> => {
+      const sessionEpoch = migrationSessionEpochRef.current;
+      const sessionKey = migrationSessionKeyRef.current;
+      const result = await submitMigrationSecretValue(input);
+      if (!result.ok) return result;
+      if (
+        !appMountedRef.current ||
+        sessionEpoch !== migrationSessionEpochRef.current ||
+        sessionKey !== migrationSessionKeyRef.current
+      ) {
+        return result;
+      }
+      importedMigrationKeysRef.current.add(result.variable.key);
+      void refreshMigrationSecrets();
+      return result;
+    },
+    [refreshMigrationSecrets],
+  );
+
+  const handleOpenMigration = useCallback(async (): Promise<void> => {
+    if (!migrationCapable) return;
+    setWorkflowMenuOpen(false);
+    setMigrationDrawerOpen(true);
+    setMigrationError(null);
+    let current = migrationStatusRef.current;
+    if (current === null) {
+      const epoch = migrationSessionEpochRef.current;
+      try {
+        const fetched = await getMigrationChannelStatus();
+        if (!appMountedRef.current || epoch !== migrationSessionEpochRef.current) return;
+        if (fetched !== null && fetched !== undefined) {
+          current = fetched;
+          applyMigrationStatus(fetched);
+        }
+      } catch (cause) {
+        if (appMountedRef.current) setMigrationError(messageOf(cause));
+        return;
+      }
+    }
+    if (current?.enabled === true) {
+      void refreshMigrationSecrets();
+      return;
+    }
+    try {
+      await handleStartMigrationChannel();
+    } catch {
+      // The drawer renders the error banner and offers retry.
+    }
+  }, [applyMigrationStatus, handleStartMigrationChannel, migrationCapable, refreshMigrationSecrets]);
+
+  const handleMigrationEvent = useCallback(
+    async (event: MigrationEvent): Promise<void> => {
+      if (event.kind === 'channel_changed') {
+        const previousKey = migrationSessionKeyRef.current;
+        applyMigrationStatus(event.status);
+        if (previousKey !== migrationSessionKeyRef.current || event.status.enabled !== true) {
+          setMigrationGuideText(null);
+          importedMigrationKeysRef.current = new Set();
+          setMigrationPendingSecrets([]);
+          setMigrationReadySecrets([]);
+          setMigrationSecretsWarning(null);
+          // Closing/changing the channel leaves any unresolved dirty-draft conflict visible.
+          migrationSecretsReqSeqRef.current += 1;
+          migrationRunsReqSeqRef.current += 1;
+          pendingNotificationApprovalRef.current = null;
+        }
+        if (event.status.enabled === true) void refreshMigrationSecrets();
+        return;
+      }
+      const eventEpoch = migrationSessionEpochRef.current;
+      const eventKey = migrationSessionKeyRef.current;
+      const isEventCurrent = (): boolean =>
+        appMountedRef.current &&
+        eventEpoch === migrationSessionEpochRef.current &&
+        eventKey === migrationSessionKeyRef.current;
+      if (migrationStatusRef.current?.enabled !== true || !isEventCurrent()) return;
+      switch (event.kind) {
+        case 'workflow_created': {
+          const updated = mergeMigrationWorkflowSummary(
+            migrationStatusRef.current,
+            event.workflow,
+          );
+          if (updated !== null) applyMigrationStatus(updated);
+          const eventSeq = ++migrationWorkflowEventSeqRef.current;
+          const guard = (): boolean =>
+            isEventCurrent() && eventSeq === migrationWorkflowEventSeqRef.current;
+          try {
+            await refreshWorkflows(guard);
+          } catch {
+            if (!guard()) return;
+            // The root draft reload below still works from the event graph id.
+          }
+          if (!guard()) return;
+          void refreshMigrationStatus();
+          const statusNow = migrationStatusRef.current;
+          if (
+            statusNow?.enabled !== true ||
+            statusNow.scope.mode !== 'create_only'
+          ) {
+            return;
+          }
+          if (workbenchRef.current.dirty) {
+            setToast(
+              `外部助手已新建工作流「${event.workflow.title}」，请先保存或放弃当前修改后再切换`,
+            );
+            return;
+          }
+          if (!guard()) return;
+          await migrationSwitchWorkflow(event.graphId, event.workflow.title, guard);
+          return;
+        }
+        case 'draft_updated': {
+          const updated = mergeMigrationWorkflowSummary(
+            migrationStatusRef.current,
+            event.workflow,
+          );
+          if (updated !== null) applyMigrationStatus(updated);
+          const draftEventSeqByGraph = migrationDraftEventSeqRef.current;
+          const eventSeq = (draftEventSeqByGraph[event.graphId] ?? 0) + 1;
+          draftEventSeqByGraph[event.graphId] = eventSeq;
+          migrationDraftUpdateInfoRef.current[event.graphId] = {
+            seq: eventSeq,
+            title: event.workflow.title,
+            updatedAt: event.workflow.updatedAt,
+          };
+          const guard = (): boolean =>
+            isEventCurrent() && draftEventSeqByGraph[event.graphId] === eventSeq;
+          let externalSyncToken: number | null = null;
+          // Only a dirty active draft enters the persistent paused-conflict state; pause
+          // synchronously before any await so a 500ms writer cannot race the stale revision.
+          // A clean active draft marks an in-flight external sync barrier for the same scope:
+          // its first local edit immediately becomes a persistent paused conflict (R3 P1-2).
+          if (activeGraphIdRef.current === event.graphId) {
+            const activeScope = captureDraftScope();
+            if (activeScope !== null && activeScope.graphId === event.graphId) {
+              if (workbenchRef.current.dirty) {
+                pauseMigrationDraftWrites(activeScope, event.workflow.title);
+              } else {
+                const token = ++migrationExternalSyncSeqRef.current;
+                migrationExternalSyncRef.current = {
+                  graphId: event.graphId,
+                  epoch: activeScope.epoch,
+                  token,
+                  title: event.workflow.title,
+                };
+                externalSyncToken = token;
+              }
+            }
+          }
+          try {
+            try {
+              await refreshWorkflows(guard);
+            } catch {
+              if (!guard()) return;
+              // Non-fatal: the active draft reload below is independent of the list.
+            }
+            if (!guard()) return;
+            void refreshMigrationStatus();
+            void refreshMigrationSecrets();
+            if (!guard()) return;
+            if (activeGraphIdRef.current !== event.graphId) return;
+            const scope = captureDraftScope();
+            if (scope === null || scope.graphId !== event.graphId) {
+              // Ready captureDraftScope rejects mid-switch writes; the active switch loop
+              // observes migrationDraftEventSeqRef/migrationDraftUpdateInfoRef before it
+              // unlocks and refetches the latest draft (Issue #206 R4 P1-A).
+              return;
+            }
+            if (workbenchRef.current.dirty) {
+              pauseMigrationDraftWrites(scope, event.workflow.title);
+              return;
+            }
+            await migrationDraftReload(event.graphId, event.workflow.title, { guard });
+            return;
+          } finally {
+            if (externalSyncToken !== null) {
+              const currentSync = migrationExternalSyncRef.current;
+              if (currentSync?.token === externalSyncToken) {
+                migrationExternalSyncRef.current = null;
+              }
+            }
+          }
+        }
+        case 'secret_imported': {
+          importedMigrationKeysRef.current.add(event.targetKey);
+          void refreshMigrationStatus();
+          void refreshMigrationSecrets();
+          void refreshMigrationRuns();
+          return;
+        }
+        case 'trial_started':
+        case 'trial_updated': {
+          void refreshMigrationStatus();
+          void refreshMigrationRuns();
+          return;
+        }
+        case 'trial_blocked': {
+          void refreshMigrationStatus();
+          void refreshMigrationRuns();
+          if (event.reason.trim() !== '') setToast(`外部试跑已暂停：${event.reason}`);
+          return;
+        }
+      }
+    },
+    [
+      applyMigrationStatus,
+      captureDraftScope,
+      migrationDraftReload,
+      migrationSwitchWorkflow,
+      pauseMigrationDraftWrites,
+      refreshMigrationRuns,
+      refreshMigrationSecrets,
+      refreshMigrationStatus,
+      refreshWorkflows,
+    ],
+  );
+
+  const migrationEventHandlerRef = useRef<(event: MigrationEvent) => void>(() => undefined);
+  migrationEventHandlerRef.current = (event) => {
+    void handleMigrationEvent(event);
+  };
+
+  const openMigrationApprovalDialog = useCallback(
+    (approval: PendingApproval): void => {
+      const kind = approval.checkpointKind;
+      if (kind === 'browser_login') setLoginDrawer(approval);
+      else if (kind === 'local_network_access') setLocalAccessDialog(approval);
+      else if (kind === 'sensitive_action') setSensitiveActionDialog(approval);
+      else if (kind === 'challenge' || kind === 'operator_takeover') {
+        const sessionId = approval.browserSessionId;
+        if (sessionId !== undefined && sessionId !== '') {
+          setLiveWatch({ nodeId: approval.nodeId, sessionId });
+        } else {
+          setToast('该通知对应的浏览器窗口尚未同步，请稍后在待办或画布中查看');
+        }
+      }
+    },
+    [setLocalAccessDialog, setLoginDrawer, setLiveWatch, setSensitiveActionDialog],
+  );
+
+  const handleNotificationDeepLink = useCallback(
+    async (payload: MigrationDeepLinkPayload): Promise<void> => {
+      const seq = ++migrationDeepLinkSeqRef.current;
+      pendingNotificationApprovalRef.current = null;
+      let expectedGraphId = activeGraphIdRef.current;
+      let expectedGraphEpoch = draftEpochRef.current;
+      let expectedRunId = selectedRunIdRef.current;
+      const isLatest = (): boolean =>
+        appMountedRef.current &&
+        seq === migrationDeepLinkSeqRef.current &&
+        activeGraphIdRef.current === expectedGraphId &&
+        draftEpochRef.current === expectedGraphEpoch &&
+        selectedRunIdRef.current === expectedRunId;
+      const graphId = payload.graphId?.trim();
+      const runId = payload.runId?.trim();
+      const nodeId = payload.nodeId?.trim();
+      const sessionId = payload.browserSessionId?.trim();
+      const kind = payload.checkpointKind;
+      let targetGraphId =
+        graphId !== undefined && graphId !== '' ? graphId : null;
+      if (
+        targetGraphId === null &&
+        runId !== undefined &&
+        runId !== ''
+      ) {
+        try {
+          const runView = await getRun(runId);
+          if (!isLatest()) return;
+          targetGraphId = runView.graphId;
+        } catch {
+          if (isLatest()) {
+            setToast('无法定位通知对应的运行记录，请稍后在运行历史中查看');
+          }
+          return;
+        }
+      }
+      if (!isLatest()) return;
+      if (
+        targetGraphId !== null &&
+        targetGraphId !== activeGraphIdRef.current
+      ) {
+        if (workbenchRef.current.dirty) {
+          setToast('当前工作流有未保存修改，未切换到通知对应的工作流');
+          return;
+        }
+        const switched = await switchWorkflowRef.current(targetGraphId);
+        if (!switched) {
+          if (appMountedRef.current && seq === migrationDeepLinkSeqRef.current) {
+            if (
+              activeGraphIdRef.current === expectedGraphId &&
+              draftEpochRef.current === expectedGraphEpoch
+            ) {
+              setToast('无法切换到通知对应的工作流，请稍后重试');
+            }
+          }
+          return;
+        }
+        if (!appMountedRef.current || seq !== migrationDeepLinkSeqRef.current) return;
+        if (activeGraphIdRef.current !== targetGraphId) return;
+        expectedGraphId = targetGraphId;
+        expectedGraphEpoch = draftEpochRef.current;
+        expectedRunId = selectedRunIdRef.current;
+      }
+      if (runId !== undefined && runId !== '') {
+        setSelectedRunId(runId);
+        selectedRunIdRef.current = runId;
+        expectedRunId = runId;
+      }
+      if (nodeId !== undefined && nodeId !== '') {
+        setSelectedNodeId(nodeId);
+        focusNonceRef.current += 1;
+        setFocusRequest({ nodeId, nonce: focusNonceRef.current });
+        setAgentPanelOpen(false);
+        setReviewConsoleNodeId(null);
+      }
+      if (
+        runId === undefined ||
+        runId === '' ||
+        nodeId === undefined ||
+        nodeId === '' ||
+        kind === undefined
+      ) {
+        return;
+      }
+      const target = { runId, nodeId, kind, ...(sessionId ? { sessionId } : {}) };
+      let pendingRaw: PendingApproval[] = [];
+      let pendingFetchFailed = false;
+      const graphForPending = targetGraphId ?? activeGraphIdRef.current;
+      if (graphForPending !== null) {
+        try {
+          const pending = await listPendingApprovals(graphForPending);
+          if (!isLatest()) return;
+          pendingRaw = pending.approvals;
+          setPendingApprovals(
+            pendingRaw.filter((entry) => !isHiddenSuspendedInterruption(entry)),
+          );
+        } catch {
+          if (!isLatest()) return;
+          pendingFetchFailed = true;
+          pendingRaw = pendingApprovalsRef.current;
+        }
+      }
+      if (!isLatest()) return;
+      const matches = pendingRaw.filter((entry) =>
+        pendingApprovalMatchesDeepLink(entry, target),
+      );
+      // Keep the global pending list intact for manual recovery, but prevent an expired or
+      // suspended deep-link target from being auto-opened by the normal candidate effect.
+      for (const entry of matches) {
+        if (pendingApprovalIsUnusableForNotification(entry)) {
+          dismissedCheckpointsRef.current.add(pendingCheckpointKey(entry));
+        }
+      }
+      const liveMatch = matches.find((entry) => !pendingApprovalIsUnusableForNotification(entry));
+      if (liveMatch !== undefined) {
+        openMigrationApprovalDialog(liveMatch);
+        return;
+      }
+      if (matches.some((entry) => pendingApprovalIsUnusableForNotification(entry))) {
+        setToast('该通知对应的待处理项已失效，请到待办或画布中查看');
+        return;
+      }
+      const streamState = streamsRunIdRef.current === runId ? streamsRef.current[nodeId] : undefined;
+      const checkpoint = streamState?.checkpoint;
+      const streamAttempt = streamState?.attempt ?? 0;
+      const checkpointMatches =
+        checkpoint !== undefined &&
+        checkpoint.checkpointKind === kind &&
+        (sessionId === undefined ||
+          sessionId === '' ||
+          checkpoint.browserSessionId === sessionId);
+      if (checkpointMatches && checkpoint !== undefined) {
+        if (
+          checkpoint.suspended === true ||
+          pendingApprovalIsUnusableForNotification({
+            suspended: checkpoint.suspended,
+            deadlineAt: checkpoint.deadlineAt,
+          })
+        ) {
+          setToast('该通知对应的待处理项已失效，请到待办或画布中查看');
+          return;
+        }
+        if (
+          checkpoint.checkpointId !== undefined &&
+          checkpoint.checkpointId !== '' &&
+          streamAttempt > 0
+        ) {
+          openMigrationApprovalDialog(
+            approvalFromCheckpoint(nodeId, checkpoint, runId, streamAttempt),
+          );
+          return;
+        }
+      }
+      if (kind === 'challenge' || kind === 'operator_takeover') {
+        const sid = sessionId ?? checkpoint?.browserSessionId;
+        if (sid !== undefined && sid !== '') {
+          setLiveWatch({ nodeId, sessionId: sid });
+          return;
+        }
+        setToast('该通知对应的浏览器窗口尚未同步，请稍后在待办或画布中查看');
+        return;
+      }
+      if (pendingFetchFailed) {
+        setToast('无法读取待处理项，请稍后在待办或画布中重试');
+        return;
+      }
+      // Real records have not synced yet: remember the target so the first real pending or
+      // SSE checkpoint can take over, but never fabricate a submittable form.
+      pendingNotificationApprovalRef.current = {
+        seq,
+        graphId: graphForPending ?? '',
+        graphEpoch: draftEpochRef.current,
+        ...target,
+      };
+      setToast('该待处理项尚未同步到本机，请稍候在画布或待办中查看');
+    },
+    [
+      openMigrationApprovalDialog,
+      setAgentPanelOpen,
+      setReviewConsoleNodeId,
+      setSelectedNodeId,
+      setSelectedRunId,
+    ],
+  );
+
+  const notificationDeepLinkHandlerRef = useRef<(payload: MigrationDeepLinkPayload) => void>(
+    () => undefined,
+  );
+  notificationDeepLinkHandlerRef.current = (payload) => {
+    void handleNotificationDeepLink(payload);
+  };
+
+  useEffect(() => {
+    const target = pendingNotificationApprovalRef.current;
+    if (target === null || !appMountedRef.current) return;
+    if (migrationDeepLinkSeqRef.current !== target.seq) {
+      pendingNotificationApprovalRef.current = null;
+      return;
+    }
+    if (
+      draftEpochRef.current !== target.graphEpoch ||
+      activeGraphIdRef.current !== target.graphId ||
+      selectedRunIdRef.current !== target.runId
+    ) {
+      pendingNotificationApprovalRef.current = null;
+      return;
+    }
+    const matches = pendingApprovals.filter((entry) =>
+      pendingApprovalMatchesDeepLink(entry, target),
+    );
+    const liveMatch = matches.find((entry) => !pendingApprovalIsUnusableForNotification(entry));
+    if (liveMatch !== undefined) {
+      pendingNotificationApprovalRef.current = null;
+      openMigrationApprovalDialog(liveMatch);
+      return;
+    }
+    if (matches.some((entry) => pendingApprovalIsUnusableForNotification(entry))) {
+      pendingNotificationApprovalRef.current = null;
+      setToast('该通知对应的待处理项已失效，请到待办或画布中查看');
+      return;
+    }
+    const streamState =
+      streamsRunIdRef.current === target.runId ? streams[target.nodeId] : undefined;
+    const checkpoint = streamState?.checkpoint;
+    const streamAttempt = streamState?.attempt ?? 0;
+    if (
+      checkpoint !== undefined &&
+      checkpoint.checkpointKind === target.kind &&
+      (target.sessionId === undefined ||
+        checkpoint.browserSessionId === target.sessionId)
+    ) {
+      if (
+        checkpoint.suspended === true ||
+        pendingApprovalIsUnusableForNotification({
+          suspended: checkpoint.suspended,
+          deadlineAt: checkpoint.deadlineAt,
+        })
+      ) {
+        pendingNotificationApprovalRef.current = null;
+        setToast('该通知对应的待处理项已失效，请到待办或画布中查看');
+        return;
+      }
+      if (
+        checkpoint.checkpointId !== undefined &&
+        checkpoint.checkpointId !== '' &&
+        streamAttempt > 0
+      ) {
+        pendingNotificationApprovalRef.current = null;
+        openMigrationApprovalDialog(
+          approvalFromCheckpoint(
+            target.nodeId,
+            checkpoint,
+            target.runId,
+            streamAttempt,
+          ),
+        );
+      }
+    }
+  }, [activeGraphId, openMigrationApprovalDialog, pendingApprovals, selectedRunId, streams]);
+
+  const handleMigrationManualRefresh = useCallback(async (): Promise<void> => {
+    const notice = migrationDraftNotice;
+    if (notice === null) return;
+    if (notice.graphId !== activeGraphIdRef.current) {
+      setMigrationDraftNotice(null);
+      return;
+    }
+    const scope = captureDraftScope();
+    if (scope === null || scope.graphId !== notice.graphId) {
+      setMigrationDraftNotice(null);
+      return;
+    }
+    // Discard the stale queued/in-flight writers first; the notice clears only after the
+    // manual reload succeeds so a failed refresh keeps telling the operator local edits differ.
+    discardPendingDraftWrites();
+    await migrationDraftReload(notice.graphId, notice.title, { manual: true });
+  }, [captureDraftScope, discardPendingDraftWrites, migrationDraftNotice, migrationDraftReload]);
+
+  useEffect(() => {
+    if (!migrationCapable) return;
+    let active = true;
+    const epoch = migrationSessionEpochRef.current;
+    const seq = ++migrationStatusReqSeqRef.current;
+    void (async () => {
+      try {
+        const status = await getMigrationChannelStatus();
+        if (
+          !active ||
+          !appMountedRef.current ||
+          seq !== migrationStatusReqSeqRef.current ||
+          epoch !== migrationSessionEpochRef.current ||
+          status === null ||
+          status === undefined
+        ) {
+          return;
+        }
+        applyMigrationStatus(status);
+        if (status.enabled) void refreshMigrationSecrets();
+      } catch (cause) {
+        if (
+          active &&
+          appMountedRef.current &&
+          seq === migrationStatusReqSeqRef.current
+        ) {
+          setMigrationError(messageOf(cause));
+        }
+      }
+    })();
+    const unsubscribeEvents = subscribeMigrationEvents((event) =>
+      migrationEventHandlerRef.current(event),
+    );
+    return () => {
+      active = false;
+      unsubscribeEvents();
+    };
+  }, [applyMigrationStatus, migrationCapable, refreshMigrationSecrets]);
+
+  useEffect(() => {
+    const unsubscribeDeepLink = subscribeNotificationDeepLinks((payload) =>
+      notificationDeepLinkHandlerRef.current(payload),
+    );
+    return () => unsubscribeDeepLink();
+  }, []);
+
+  // `/secrets/placeholders` emits no channel event: poll lightweight metadata only while the
+  // drawer is open and the channel is enabled, and stop on close/disable/unmount (R1 P1-4).
+  useEffect(() => {
+    if (
+      !migrationCapable ||
+      !migrationDrawerOpen ||
+      migrationStatus?.enabled !== true
+    ) {
+      return;
+    }
+    const epoch = migrationSessionEpochRef.current;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let inFlight = false;
+    const schedule = (): void => {
+      if (cancelled) return;
+      timer = setTimeout(() => {
+        void tick();
+      }, MIGRATION_SECRET_POLL_MS);
+    };
+    const tick = async (): Promise<void> => {
+      timer = null;
+      if (
+        cancelled ||
+        !appMountedRef.current ||
+        !migrationDrawerOpenRef.current ||
+        epoch !== migrationSessionEpochRef.current ||
+        migrationStatusRef.current?.enabled !== true
+      ) {
+        return;
+      }
+      // Serial polling: never start a second request while a slow one (including an
+      // event/manual refresh) is still in flight, otherwise the next timer tick would
+      // invalidate the previous response by seq.
+      if (inFlight || migrationSecretsInFlightRef.current > 0) {
+        schedule();
+        return;
+      }
+      inFlight = true;
+      try {
+        await refreshMigrationSecrets();
+      } finally {
+        inFlight = false;
+        schedule();
+      }
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [
+    migrationCapable,
+    migrationDrawerOpen,
+    migrationStatus?.createdAt,
+    migrationStatus?.enabled,
+    refreshMigrationSecrets,
+  ]);
+
+  // Invalidate every late migration async write-back on unmount (R1 P1-7).
+  useEffect(() => {
+    appMountedRef.current = true;
+    return () => {
+      appMountedRef.current = false;
+      migrationSessionEpochRef.current += 1;
+      migrationStatusReqSeqRef.current += 1;
+      migrationSecretsReqSeqRef.current += 1;
+      migrationRunsReqSeqRef.current += 1;
+      migrationActionSeqRef.current += 1;
+      migrationWorkflowEventSeqRef.current += 1;
+      migrationDraftEventSeqRef.current = {};
+      migrationDeepLinkSeqRef.current += 1;
+      pendingNotificationApprovalRef.current = null;
+    };
+  }, []);
 
   /** Record one checkpoint as resolved: remember it, drop it locally, refresh run + pending. */
   const markCheckpointResolved = useCallback(
@@ -8407,6 +10530,37 @@ export function App() {
 
     if (hasWaiting || resolutions.length > 0) void refreshPendingApprovals();
     if (resolutions.length === 0) return;
+    const watcher = pendingNotificationApprovalRef.current;
+    if (watcher !== null && watcher.runId === selectedRunId) {
+      const watcherResolved = fresh.some((event) => {
+        if (event.kind !== 'checkpoint_resolved') return false;
+        const payload = event.payload ?? {};
+        const eventNodeId =
+          typeof payload['nodeId'] === 'string' ? payload['nodeId'] : event.nodeId;
+        if (eventNodeId !== watcher.nodeId) return false;
+        const eventKind =
+          typeof payload['checkpointKind'] === 'string'
+            ? payload['checkpointKind']
+            : undefined;
+        if (eventKind !== undefined && eventKind !== watcher.kind) return false;
+        const eventSession =
+          typeof payload['browserSessionId'] === 'string'
+            ? payload['browserSessionId']
+            : undefined;
+        if (
+          watcher.sessionId !== undefined &&
+          eventSession !== undefined &&
+          eventSession !== watcher.sessionId
+        ) {
+          return false;
+        }
+        return true;
+      });
+      if (watcherResolved) {
+        pendingNotificationApprovalRef.current = null;
+        setToast('该通知对应的待处理项已结束或已失效，请到待办或画布中查看');
+      }
+    }
 
     const matchesResolved = (entry: PendingApproval): boolean =>
       resolutions.some((resolution) => approvalMatchesResolution(entry, resolution));
@@ -9267,17 +11421,46 @@ export function App() {
     (next: BlackboardSnapshot) => {
       if (viewingSnapshotRef.current) return;
       if (!hasValidGraphId()) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
+      const pauseExternalSync = pauseMigrationDraftForExternalSync(scope);
+      draftEditEpochRef.current += 1;
       workbench.setBlackboard(next);
-      pendingBlackboardRef.current = next;
+      // R1 P1-1 / R3 P1-2: keep the optimistic value on screen while an external draft update
+      // pauses this dirty draft, but never arm a delayed write against the stale revision.
+      if (pauseExternalSync || isMigrationDraftWritePaused(scope)) return;
+      const entry = {
+        next,
+        scope,
+        generation: draftWriteGenerationRef.current,
+      };
+      pendingBlackboardRef.current = entry;
       if (blackboardTimer.current !== null) clearTimeout(blackboardTimer.current);
       blackboardTimer.current = setTimeout(() => {
+        blackboardTimer.current = null;
+        if (pendingBlackboardRef.current !== entry) return;
         // Diff against what the server last acknowledged (inside the queue) so a deletion made
         // inside the debounce window still names its `removeKeys` (P1-8).
         pendingBlackboardRef.current = null;
+        if (
+          entry.generation !== draftWriteGenerationRef.current ||
+          !isDraftScopeCurrent(entry.scope) ||
+          isMigrationDraftWritePaused(entry.scope)
+        ) {
+          return;
+        }
         persistSharedSettings(next, '编辑共享设定');
       }, BLACKBOARD_DEBOUNCE_MS);
     },
-    [persistSharedSettings, workbench, hasValidGraphId],
+    [
+      captureDraftScope,
+      isDraftScopeCurrent,
+      isMigrationDraftWritePaused,
+      pauseMigrationDraftForExternalSync,
+      persistSharedSettings,
+      workbench,
+      hasValidGraphId,
+    ],
   );
 
   const highlight: FlowHighlight = useMemo(() => {
@@ -9385,6 +11568,15 @@ export function App() {
       ? `${buildJob.name === '' ? '新建工作流' : buildJob.name}（草稿）`
       : (workflows.find((workflow) => workflow.graphId === activeGraphId)?.name ??
         '未命名工作流');
+  const lockedMigrationScope =
+    migrationStatus !== null && migrationStatus.scope.mode === 'locked_workflow'
+      ? migrationStatus.scope
+      : null;
+  const migrationScopeWorkflowName =
+    lockedMigrationScope === null
+      ? workflowName
+      : (workflows.find((workflow) => workflow.graphId === lockedMigrationScope.graphId)?.name ??
+        workflowName);
 
   /** Real elapsed for the build UI: measured from the first event, or from submit before it. */
   const buildElapsedMs =
@@ -9953,6 +12145,14 @@ export function App() {
         isDark={theme.isDark}
         showDesktopButton={desktopRuntime}
         onOpenDesktopManager={() => setDesktopManagerOpen(true)}
+        desktopMigrationAvailable={migrationCapable}
+        migrationChannelActive={migrationStatus?.enabled === true}
+        migrationDrawerOpen={migrationDrawerOpen}
+        onOpenMigrationDrawer={() => {
+          setMigrationDrawerOpen(true);
+          void refreshMigrationStatus();
+          void refreshMigrationSecrets();
+        }}
         tidyLabel={tidyLabel}
         tidyTitle={tidyTitle}
         tidyDisabled={tidyDisabled}
@@ -10025,7 +12225,7 @@ export function App() {
         {newDraft ? null : (
           <SharedSettingsRail
             blackboard={blackboard}
-            readOnly={viewingSnapshot}
+            readOnly={viewingSnapshot || draftSwitching}
             onChange={handleBlackboardChange}
             count={
               normalizeBlackboard(blackboard).params.length +
@@ -10083,6 +12283,45 @@ export function App() {
             hidden={runMenuOpen}
             onReturnToDraft={() => handleReturnToDraft()}
           >
+            {migrationDraftNotice !== null &&
+            migrationDraftNotice.graphId === activeGraphId ? (
+              <div
+                data-migration-draft-notice="true"
+                data-collapsed={migrationDraftNotice.collapsed ? 'true' : 'false'}
+                className="flex max-w-full items-start gap-2 rounded-lg border border-accent/40 bg-accent-soft/95 px-3 py-2 font-body-sm text-body-sm text-accent-ink shadow-lg"
+              >
+                <Icon name="info" size={15} className="mt-0.5 shrink-0" />
+                <span className="min-w-0 break-words">
+                  {migrationDraftNotice.collapsed
+                    ? '本地改动已暂停自动保存，请刷新查看服务器最新版本。'
+                    : '外部助手已更新工作流草稿。你本地有未保存的修改，已保留本地内容。'}
+                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-migration-refresh-draft="true"
+                    onClick={() => void handleMigrationManualRefresh()}
+                    className="h-7 whitespace-nowrap rounded-lg bg-accent-solid px-2.5 font-label-sm text-label-sm text-white transition-colors hover:bg-accent-solid-hover"
+                  >
+                    刷新查看最新
+                  </button>
+                  {migrationDraftNotice.collapsed ? null : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setMigrationDraftNotice((current) =>
+                          current === null ? null : { ...current, collapsed: true },
+                        )
+                      }
+                      className="flex h-7 w-7 items-center justify-center rounded-lg text-accent-ink transition-colors hover:bg-accent-soft"
+                      aria-label="关闭"
+                    >
+                      <Icon name="close" size={14} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : null}
             {rerunFallback === null ? null : (
               <div className="flex max-w-full items-start gap-2 rounded-lg border border-warning/40 bg-warning-soft/95 px-3 py-2 font-body-sm text-body-sm text-warning-ink shadow-lg">
                 <Icon name="info" size={15} className="mt-0.5 shrink-0" />
@@ -10368,6 +12607,9 @@ export function App() {
                   setWorkflowMenuOpen(false);
                   setImportWizardOpen(true);
                 }}
+                onMigrate={
+                  migrationCapable ? () => void handleOpenMigration() : undefined
+                }
                 onClose={() => setWorkflowMenuOpen(false)}
               />
             </div>
@@ -10968,6 +13210,50 @@ export function App() {
               />
             );
           })()}
+
+      {migrationCapable && migrationDrawerOpen ? (
+        <MigrationChannelDrawer
+          status={migrationStatus}
+          guideText={migrationGuideText}
+          loading={migrationStatus === null && migrationBusy}
+          error={migrationError}
+          busy={migrationBusy}
+          pendingSecrets={migrationPendingSecrets}
+          readySecrets={migrationReadySecrets}
+          secretsWarning={migrationSecretsWarning}
+          scopeWorkflowName={migrationScopeWorkflowName}
+          onClose={() => {
+            setMigrationDrawerOpen(false);
+          }}
+          onStartChannel={handleStartMigrationChannel}
+          onStopChannel={handleStopMigrationChannel}
+          onResetCircuit={handleResetMigrationCircuit}
+          onImportFromClipboard={handleMigrationClipboardImport}
+          onSubmitSecret={handleMigrationSecretSubmit}
+          onOpenWorkflow={(graphId) => {
+            if (graphId === activeGraphIdRef.current) {
+              setMigrationDrawerOpen(false);
+              return;
+            }
+            if (workbenchRef.current.dirty) {
+              setToast('当前工作流有未保存修改，请先保存或放弃后再切换');
+              return;
+            }
+            const title =
+              migrationStatus?.migratedWorkflows.find(
+                (workflow) => workflow.graphId === graphId,
+              )?.title ??
+              workflows.find((workflow) => workflow.graphId === graphId)?.name ??
+              '外部助手迁移的工作流';
+            setMigrationDrawerOpen(false);
+            void migrationSwitchWorkflow(graphId, title);
+          }}
+          onRefreshSecrets={() => {
+            void refreshMigrationStatus();
+            void refreshMigrationSecrets();
+          }}
+        />
+      ) : null}
 
       {loginDrawer === null ? null : (
         <BrowserLoginDrawer

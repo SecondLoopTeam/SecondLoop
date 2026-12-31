@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop — 从外部助手迁移</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-container-high": "#e2e7ff",
+            "on-secondary-fixed-variant": "#005320",
+            "on-primary-container": "#eeefff",
+            "surface-container-low": "#f2f3ff",
+            "error": "#ba1a1a",
+            "secondary-fixed-dim": "#62df7d",
+            "surface-dim": "#d2d9f4",
+            "on-secondary-container": "#007230",
+            "secondary-container": "#7cf994",
+            "on-primary-fixed": "#00174b",
+            "on-error": "#ffffff",
+            "on-tertiary-fixed": "#2f1500",
+            "secondary-fixed": "#7ffc97",
+            "on-secondary": "#ffffff",
+            "error-container": "#ffdad6",
+            "inverse-on-surface": "#eef0ff",
+            "surface-bright": "#faf8ff",
+            "on-tertiary-container": "#ffede1",
+            "primary-fixed-dim": "#b4c5ff",
+            "on-surface-variant": "#434655",
+            "on-surface": "#131b2e",
+            "surface-container-lowest": "#ffffff",
+            "tertiary-fixed": "#ffdcc3",
+            "on-error-container": "#93000a",
+            "outline": "#737686",
+            "primary-container": "#2563eb",
+            "surface-tint": "#0053db",
+            "outline-variant": "#c3c6d7",
+            "tertiary-container": "#a65900",
+            "surface-variant": "#dae2fd",
+            "secondary": "#006e2d",
+            "tertiary-fixed-dim": "#ffb77d",
+            "on-background": "#131b2e",
+            "on-tertiary": "#ffffff",
+            "primary": "#004ac6",
+            "inverse-primary": "#b4c5ff",
+            "on-primary": "#ffffff",
+            "tertiary": "#824500",
+            "inverse-surface": "#283044",
+            "on-primary-fixed-variant": "#003ea8",
+            "surface": "#faf8ff",
+            "primary-fixed": "#dbe1ff",
+            "surface-container-highest": "#dae2fd",
+            "surface-container": "#eaedff",
+            "background": "#faf8ff",
+            "on-secondary-fixed": "#002109",
+            "on-tertiary-fixed-variant": "#6e3900"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-md": "0.75rem",
+            "margin": "1rem",
+            "space-xl": "1.5rem",
+            "space-lg": "1rem",
+            "space-sm": "0.5rem",
+            "gutter": "0.75rem",
+            "space-xs": "0.25rem"
+          },
+          "fontFamily": {
+            "label-sm": ["Inter"],
+            "label-md": ["Inter"],
+            "headline-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "headline-lg": ["Inter"],
+            "headline-sm": ["Inter"],
+            "title-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "body-sm": ["Inter"],
+            "body-md": ["Inter"]
+          },
+          "fontSize": {
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .dot-grid-canvas {
+      background-image: radial-gradient(#c3c6d7 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 300, 'GRAD' 0, 'opsz' 24;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md antialiased overflow-hidden select-none">
+<!-- Main Desktop Workbench Shell (1440x900) -->
+<div class="relative w-screen h-screen flex flex-col overflow-hidden">
+<!-- TopNavBar (Workbench) -->
+<header class="flex justify-between items-center w-full px-space-lg h-12 z-10 bg-surface-container-lowest border-b border-outline-variant shrink-0"><div class="flex items-center gap-4"><div class="flex items-center gap-1.5 mr-1"><span class="w-3 h-3 rounded-full bg-[#ff5f57]"></span><span class="w-3 h-3 rounded-full bg-[#febc2e]"></span><span class="w-3 h-3 rounded-full bg-[#28c840]"></span></div><div class="flex items-center gap-2"><div class="w-5 h-5 rounded-lg bg-primary-container flex items-center justify-center"><span class="material-symbols-outlined text-on-primary text-[14px]">hub</span></div><span class="text-headline-sm font-headline-sm font-semibold text-on-surface">SecondLoop</span></div><div class="h-4 w-[1px] bg-outline-variant"></div><button class="h-7 px-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low text-label-md font-label-md text-on-surface flex items-center gap-1.5 transition-colors" type="button"><span>小红书图文自动发布</span><span class="material-symbols-outlined text-[16px] text-on-surface-variant">expand_more</span></button><a class="px-2.5 py-1 rounded-lg text-label-md font-label-md text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-all duration-150" href="#">运行记录</a></div><div class="flex items-center gap-2"><button class="h-7 px-3 rounded-lg bg-primary-container text-on-primary text-label-md font-label-md flex items-center gap-1 hover:bg-primary transition-colors" type="button"><span class="material-symbols-outlined text-[15px]">play_arrow</span><span>运行</span></button><button class="h-7 px-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-label-md font-label-md text-on-surface hover:bg-surface-container-low transition-all duration-150 flex items-center gap-1" type="button"><span class="material-symbols-outlined text-[15px] text-on-surface-variant">desktop_windows</span><span>桌面端</span></button><button aria-label="切换主题" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button"><span class="material-symbols-outlined text-[17px]">light_mode</span></button><button aria-label="设置" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button"><span class="material-symbols-outlined text-[17px]">settings</span></button></div></header>
+<!-- Workbench Body (Background Canvas + Left Sidebar) -->
+<div class="relative flex-1 flex overflow-hidden dot-grid-canvas bg-surface">
+<!-- Left Node Library -->
+<!-- Background Workflow Nodes -->
+<main class="flex-1 relative p-10">
+<div class="flex items-center gap-12 mt-12 ml-12">
+<!-- Node 1 -->
+<div class="w-56 rounded-xl bg-surface-container-lowest border border-outline-variant overflow-hidden">
+<div class="h-8 px-3 border-b border-outline-variant flex items-center justify-between bg-surface-container-low/50">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-primary">auto_awesome</span>
+<span class="text-title-md font-title-md text-on-surface">文案生成</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-secondary-container/40 text-secondary text-mono-sm font-mono-sm">COMPLETED</span>
+</div>
+<div class="p-3 space-y-2 text-mono-sm font-mono-sm text-on-surface-variant">
+<div class="flex justify-between"><span>IN</span><span>prompt_tpl</span></div>
+<div class="flex justify-between"><span>OUT</span><span>draft_v1</span></div>
+</div>
+</div>
+<!-- Connector -->
+<div class="w-12 h-[1px] bg-outline-variant"></div>
+<!-- Node 2 -->
+<div class="w-56 rounded-xl bg-surface-container-lowest border border-outline-variant overflow-hidden">
+<div class="h-8 px-3 border-b border-outline-variant flex items-center justify-between bg-surface-container-low/50">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-primary">image</span>
+<span class="text-title-md font-title-md text-on-surface">封面配图</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-secondary-container/40 text-secondary text-mono-sm font-mono-sm">COMPLETED</span>
+</div>
+<div class="p-3 space-y-2 text-mono-sm font-mono-sm text-on-surface-variant">
+<div class="flex justify-between"><span>IN</span><span>draft_v1</span></div>
+<div class="flex justify-between"><span>OUT</span><span>cover_png</span></div>
+</div>
+</div>
+</div>
+</main>
+</div>
+<!-- Semi-transparent Dark Blue-Grey Overlay (#131b2e at 35% opacity) -->
+<div class="fixed inset-0 bg-on-surface/35 z-30"></div>
+<!-- Right 460px Full-Height Slide-Out Drawer -->
+<aside class="fixed top-0 right-0 h-screen w-[460px] bg-surface-container-lowest border-l border-outline-variant z-40 flex flex-col">
+<!-- 1. Fixed Top Bar (56px) -->
+<div class="h-14 px-5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<h1 class="text-headline-sm font-headline-sm text-on-surface text-[15px] font-semibold">从外部助手迁移</h1>
+<button aria-label="关闭" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors">
+<span class="text-[18px] leading-none font-normal">×</span>
+</button>
+</div>
+<!-- Drawer Scrollable Content -->
+<div class="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-5">
+<!-- 2. Compact Status Bar -->
+<div class="flex items-center">
+<div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-container-low text-on-surface-variant text-label-md font-label-md">
+<span class="w-1.5 h-1.5 rounded-full bg-outline"></span>
+<span>通道已关闭</span>
+</div>
+</div>
+<!-- 3. Main Closed-State Explanation Area -->
+<div class="rounded-xl border border-outline-variant bg-surface-container-lowest px-6 py-8 flex flex-col items-center text-center">
+<div class="w-11 h-11 rounded-xl border border-outline-variant bg-surface-container-low/50 flex items-center justify-center mb-4 text-on-surface-variant">
+<span class="material-symbols-outlined text-[24px]">link_off</span>
+</div>
+<h2 class="text-headline-sm font-headline-sm text-on-surface mb-2">本机迁移通道已关闭</h2>
+<p class="text-body-md font-body-md text-on-surface-variant leading-relaxed mb-6 max-w-[360px]">
+            外部助手已无法继续写入当前软件。已迁移到 SecondLoop 的工作流和密钥不受影响，随时可重新开启通道继续搬迁。
+          </p>
+</div>
+<!-- 4. Recent Migration Lightweight Record -->
+<div class="flex flex-col gap-2">
+<span class="text-label-sm font-label-sm text-outline">上次迁移</span>
+<button class="w-full min-h-[42px] rounded-xl border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low px-3.5 py-2.5 flex items-center justify-between gap-3 transition-colors text-left" type="button"><span class="text-body-md font-body-md text-on-surface truncate">小红书图文自动发布 · 已同步 3 个步骤</span><span class="py-1 px-1.5 text-label-md font-label-md text-primary-container hover:text-primary shrink-0 whitespace-nowrap transition-colors inline-flex items-center">打开画布 →</span></button>
+</div>
+</div>
+<!-- 5. Fixed Bottom Action Bar (56px) -->
+<div class="h-14 px-5 border-t border-outline-variant flex items-center justify-between shrink-0 bg-surface-container-lowest">
+<button class="h-8 px-3.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-md font-label-md hover:bg-surface-container-low transition-colors">
+          关闭
+        </button>
+<button class="h-8 px-4 rounded-lg bg-primary-container text-on-primary text-label-md font-label-md hover:bg-primary transition-colors active:scale-95">
+          重新开启迁移通道
+        </button>
+</div>
+</aside>
+</div>
+</body></html>

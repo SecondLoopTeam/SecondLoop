@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop - 从外部助手迁移</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "error-container": "#ffdad6",
+            "surface-dim": "#d2d9f4",
+            "on-secondary-fixed": "#002109",
+            "surface-container-highest": "#dae2fd",
+            "on-error": "#ffffff",
+            "on-secondary-container": "#007230",
+            "outline": "#737686",
+            "on-surface-variant": "#434655",
+            "primary-fixed-dim": "#b4c5ff",
+            "primary-fixed": "#dbe1ff",
+            "surface-container-low": "#f2f3ff",
+            "secondary": "#006e2d",
+            "tertiary-container": "#a65900",
+            "on-primary": "#ffffff",
+            "surface-container-high": "#e2e7ff",
+            "surface-tint": "#0053db",
+            "on-primary-container": "#eeefff",
+            "inverse-primary": "#b4c5ff",
+            "outline-variant": "#c3c6d7",
+            "on-background": "#131b2e",
+            "primary-container": "#2563eb",
+            "inverse-surface": "#283044",
+            "on-tertiary-fixed": "#2f1500",
+            "surface-bright": "#faf8ff",
+            "on-secondary": "#ffffff",
+            "surface-variant": "#dae2fd",
+            "error": "#ba1a1a",
+            "on-tertiary": "#ffffff",
+            "surface-container-lowest": "#ffffff",
+            "background": "#faf8ff",
+            "primary": "#004ac6",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "on-error-container": "#93000a",
+            "on-primary-fixed": "#00174b",
+            "on-tertiary-container": "#ffede1",
+            "inverse-on-surface": "#eef0ff",
+            "secondary-container": "#7cf994",
+            "secondary-fixed": "#7ffc97",
+            "on-surface": "#131b2e",
+            "tertiary-fixed": "#ffdcc3",
+            "tertiary-fixed-dim": "#ffb77d",
+            "surface-container": "#eaedff",
+            "tertiary": "#824500",
+            "surface": "#faf8ff",
+            "on-secondary-fixed-variant": "#005320",
+            "on-primary-fixed-variant": "#003ea8",
+            "secondary-fixed-dim": "#62df7d"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-md": "0.75rem",
+            "space-lg": "1rem",
+            "gutter": "0.75rem",
+            "space-xs": "0.25rem",
+            "margin": "1rem",
+            "space-sm": "0.5rem",
+            "space-xl": "1.5rem"
+          },
+          "fontFamily": {
+            "label-sm": ["Inter"],
+            "headline-lg": ["Inter"],
+            "headline-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "headline-sm": ["Inter"],
+            "title-md": ["Inter"],
+            "label-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"]
+          },
+          "fontSize": {
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .canvas-dot-grid {
+      background-color: #faf8ff;
+      background-image: radial-gradient(#c3c6d7 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-surface font-body-md antialiased overflow-hidden w-screen h-screen select-none">
+<!-- Workbench Shell -->
+<div class="relative w-full h-full flex flex-col">
+<!-- TopNavBar (48px) -->
+<header class="bg-surface-container-lowest border-b border-outline-variant flex justify-between items-center w-full px-space-lg h-12 z-40 shrink-0"><div class="flex items-center gap-3"><div class="flex items-center gap-1.5 mr-1"><span class="w-3 h-3 rounded-full bg-[#ff5f57]"></span><span class="w-3 h-3 rounded-full bg-[#febc2e]"></span><span class="w-3 h-3 rounded-full bg-[#28c840]"></span></div><div class="flex items-center gap-2"><div class="w-6 h-6 rounded-lg bg-primary-container flex items-center justify-center text-on-primary"><span class="material-symbols-outlined text-[16px]">hub</span></div><span class="text-headline-sm font-headline-sm font-semibold text-on-surface tracking-tight">SecondLoop</span></div><span class="text-outline-variant">/</span><button class="h-7 px-2.5 rounded-lg border border-outline-variant bg-surface-container-low/60 text-on-surface text-label-md font-label-md flex items-center gap-1.5" type="button"><span>内容选题与发布</span><span class="material-symbols-outlined text-[15px] text-on-surface-variant">expand_more</span></button><button class="h-7 px-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface-variant text-label-md font-label-md flex items-center gap-1.5" type="button"><span class="w-1.5 h-1.5 rounded-full bg-secondary"></span><span>#12 已完成</span><span class="material-symbols-outlined text-[15px]">expand_more</span></button></div><div class="flex items-center gap-2"><div class="h-7 px-2.5 rounded-lg bg-surface-container-low text-on-surface-variant text-label-sm font-label-sm flex items-center gap-1.5"><span>0 告警 · 0 错误</span></div><button class="h-7 px-3 rounded-lg bg-primary-container text-on-primary text-label-md font-label-md flex items-center gap-1" type="button"><span class="material-symbols-outlined text-[15px]" style="font-variation-settings: 'FILL' 1;">play_arrow</span><span>运行</span></button><div class="h-7 px-2.5 rounded-lg bg-secondary-container/40 text-secondary text-label-sm font-label-sm flex items-center gap-1.5"><span class="w-1.5 h-1.5 rounded-full bg-secondary animate-pulse"></span><span>迁移通道已开启</span></div><button class="h-7 px-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-md font-label-md flex items-center gap-1" type="button"><span class="material-symbols-outlined text-[15px] text-on-surface-variant">desktop_windows</span><span>桌面端</span></button><button aria-label="切换主题" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low" type="button"><span class="material-symbols-outlined text-[18px]">dark_mode</span></button><button aria-label="设置" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low" type="button"><span class="material-symbols-outlined text-[18px]">settings</span></button></div></header>
+<!-- Infinite Dot-Grid Canvas -->
+<main class="relative flex-1 canvas-dot-grid overflow-hidden">
+<!-- Subtle SVG Workflow Edges -->
+<svg class="absolute inset-0 w-full h-full pointer-events-none" xmlns="http://www.w3.org/2000/svg">
+<path d="M 336 220 C 390 220, 390 220, 444 220" fill="none" stroke="#c3c6d7" stroke-width="1.5"></path>
+<path d="M 704 220 C 758 220, 758 175, 812 175" fill="none" stroke="#c3c6d7" stroke-width="1.5"></path>
+<path d="M 704 250 C 758 250, 758 345, 812 345" fill="none" stroke="#c3c6d7" stroke-width="1.5"></path>
+</svg>
+<!-- Node 1: Trigger -->
+<div class="absolute left-20 top-36 w-64 bg-surface-container-lowest border border-outline-variant rounded-xl overflow-hidden">
+<div class="h-8 px-3 border-b border-outline-variant/60 flex items-center justify-between bg-surface-container-low/40">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-primary">bolt</span>
+<span class="text-title-md font-title-md text-on-surface">Webhook 触发器</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-secondary-container/40 text-secondary text-mono-sm font-mono-sm flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+            READY
+          </span>
+</div>
+<div class="p-3 space-y-2">
+<div class="flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-on-surface-variant">OUT</span>
+<span class="font-mono-sm text-mono-sm text-on-surface">payload.json</span>
+</div>
+</div>
+</div>
+<!-- Node 2: LLM Agent -->
+<div class="absolute left-[444px] top-36 w-[260px] bg-surface-container-lowest border border-primary-container rounded-xl overflow-hidden ring-2 ring-primary-container/15">
+<div class="h-8 px-3 border-b border-outline-variant/60 flex items-center justify-between bg-surface-container-low/60">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-primary">smart_toy</span>
+<span class="text-title-md font-title-md text-on-surface">需求解析 Agent</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-primary-fixed text-primary text-mono-sm font-mono-sm flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+            ACTIVE
+          </span>
+</div>
+<div class="p-3 space-y-1.5">
+<div class="flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-on-surface-variant">模型</span>
+<span class="font-mono-sm text-mono-sm text-on-surface">claude-3.7-sonnet</span>
+</div>
+<div class="flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-on-surface-variant">延迟</span>
+<span class="font-mono-sm text-mono-sm text-on-surface">840 ms</span>
+</div>
+</div>
+</div>
+<!-- Node 3: Schema Validator -->
+<div class="absolute left-[812px] top-28 w-60 bg-surface-container-lowest border border-outline-variant rounded-xl overflow-hidden">
+<div class="h-8 px-3 border-b border-outline-variant/60 flex items-center justify-between bg-surface-container-low/40">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant">verified</span>
+<span class="text-title-md font-title-md text-on-surface">Schema 校验</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container text-on-surface-variant text-mono-sm font-mono-sm">IDLE</span>
+</div>
+<div class="p-3">
+<div class="flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-on-surface-variant">规则集</span>
+<span class="font-mono-sm text-mono-sm text-on-surface">strict_v2</span>
+</div>
+</div>
+</div>
+<!-- Node 4: Output -->
+<div class="absolute left-[812px] top-72 w-60 bg-surface-container-lowest border border-outline-variant rounded-xl overflow-hidden">
+<div class="h-8 px-3 border-b border-outline-variant/60 flex items-center justify-between bg-surface-container-low/40">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant">output</span>
+<span class="text-title-md font-title-md text-on-surface">产物归档</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container text-on-surface-variant text-mono-sm font-mono-sm">IDLE</span>
+</div>
+<div class="p-3">
+<div class="flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-on-surface-variant">目标</span>
+<span class="font-mono-sm text-mono-sm text-on-surface">s3://artifacts</span>
+</div>
+</div>
+</div>
+</main>
+<!-- Semi-transparent Backdrop Overlay -->
+<div class="fixed inset-0 z-40" style="background-color: rgba(19, 27, 46, 0.35);"></div>
+<!-- Right-side 460px Full-Height Slide-Over Drawer -->
+<aside class="fixed top-0 right-0 h-full w-[460px] bg-surface-container-lowest border-l border-outline-variant z-50 flex flex-col">
+<!-- 1. Fixed Header (56px) -->
+<div class="h-14 px-5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<h1 class="leading-6 text-on-surface tracking-tight text-[15px] font-semibold">从外部助手迁移</h1>
+<button aria-label="关闭" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" id="close-drawer-btn">
+<span class="text-[18px] leading-none font-normal">×</span>
+</button>
+</div>
+<!-- Drawer Body -->
+<div class="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+<!-- 2. Compact Status Bar -->
+<div class="flex items-center justify-between gap-2">
+<div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-secondary-container/40 text-secondary text-label-sm font-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary animate-pulse"></span>
+<span>通道已开启 · 重启自动关闭</span>
+</div>
+<span class="px-2 py-1 rounded-lg bg-surface-container-low text-on-surface-variant text-label-sm font-label-sm">仅限本次新迁移工作流</span>
+</div>
+<!-- 3. Primary Guidance Card (No nested card borders) -->
+<section class="bg-surface-container-low border border-outline-variant rounded-xl p-4 space-y-4">
+<!-- Step 1 -->
+<div class="space-y-3">
+<p class="text-body-md font-body-md font-medium text-on-surface">1. 已自动打开本机临时通道并生成导入指导</p>
+<button class="w-full h-9 px-4 rounded-lg bg-primary-container text-on-primary text-label-md font-label-md flex items-center justify-center gap-2 hover:bg-primary active:scale-[0.99] transition-all" id="copy-guide-primary">
+<span class="material-symbols-outlined text-[16px]">content_copy</span>
+<span class="copy-btn-text">复制导入指导</span>
+</button>
+<div>
+<button class="inline-flex items-center gap-1 text-body-sm font-body-sm text-on-surface-variant hover:text-on-surface transition-colors min-h-[28px] py-1 px-1.5" id="toggle-preview-btn" type="button">
+<span class="inline-block transition-transform duration-150" id="preview-arrow">▸</span>
+<span>预览导入指导内容</span>
+</button>
+<div class="hidden mt-2 p-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-mono-sm font-mono-sm text-on-surface-variant leading-relaxed" id="preview-content">
+                请将当前工作流导出并注册到 SecondLoop 本机临时迁移通道，保持节点依赖与输入输出字段完整，完成后自动触发一次试跑校验。
+              </div>
+</div>
+</div>
+<!-- Divider -->
+<div class="border-t border-outline-variant/70"></div>
+<!-- Step 2 -->
+<div class="space-y-1.5">
+<p class="text-body-md font-body-md font-medium text-on-surface">2. 直接粘贴发给你正在跑旧工作流的外部 AI 助手，无需改配置、无需重启。</p>
+<p class="text-body-sm font-body-sm text-on-surface-variant">支持 Claude Code、Codex、Cursor、Orca 等外部助手</p>
+</div>
+</section>
+<!-- 4. Real-time Migration Status Section -->
+<section class="space-y-2.5">
+<h2 class="text-label-md font-label-md font-semibold text-on-surface">实时迁移动态</h2>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 flex items-start gap-3">
+<span class="mt-1.5 w-2 h-2 rounded-full bg-primary-container animate-pulse shrink-0"></span>
+<div class="space-y-1">
+<p class="text-body-md font-body-md font-medium text-on-surface">正在等待外部助手接入…</p>
+<p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">将导入指导发给外部助手后，新工作流和试跑进度会自动出现在这里</p>
+</div>
+</div>
+</section>
+</div>
+<!-- 5. Fixed Sticky Footer (56px) -->
+<footer class="h-14 px-5 border-t border-outline-variant bg-surface-container-lowest flex items-center justify-between shrink-0">
+<button class="h-8 px-3.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface-variant text-label-md font-label-md hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button">
+          关闭通道
+        </button>
+<button class="h-8 px-4 rounded-lg bg-primary-container text-on-primary text-label-md font-label-md hover:bg-primary active:scale-[0.99] transition-all" id="copy-guide-footer" type="button">
+<span class="copy-btn-text">复制导入指导</span>
+</button>
+</footer>
+</aside>
+</div>
+<script>
+    (function () {
+      const toggleBtn = document.getElementById('toggle-preview-btn');
+      const previewContent = document.getElementById('preview-content');
+      const previewArrow = document.getElementById('preview-arrow');
+
+      if (toggleBtn && previewContent && previewArrow) {
+        toggleBtn.addEventListener('click', function () {
+          const isHidden = previewContent.classList.contains('hidden');
+          previewContent.classList.toggle('hidden', !isHidden);
+          previewArrow.style.transform = isHidden ? 'rotate(90deg)' : 'rotate(0deg)';
+        });
+      }
+
+      const copyButtons = [
+        document.getElementById('copy-guide-primary'),
+        document.getElementById('copy-guide-footer')
+      ];
+
+      copyButtons.forEach(function (btn) {
+        if (!btn) return;
+        btn.addEventListener('click', function () {
+          const label = btn.querySelector('.copy-btn-text');
+          if (!label) return;
+          const original = label.textContent;
+          label.textContent = '已复制导入指导';
+          setTimeout(function () {
+            label.textContent = original;
+          }, 1600);
+        });
+      });
+    })();
+  </script>
+</body></html>

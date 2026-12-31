@@ -33,10 +33,10 @@ describe('new draft state entry and URL', () => {
     expect(seam).toContain('const resolved = superseded.resolvedState;');
     expect(seam).toContain('if (scopeMatches && !hookHasLocalProgressBeyond(resolved)) return resolved;');
     expect(seam).toContain('record.settled = true;');
-    expect(seam).toContain('const currentRevision = Math.max(current.loadedRevision, previewRevisionRef.current);');
+    expect(seam).toContain('const currentRevision = currentDraftRevision(current);');
     expect(seam).toContain('if (currentRevision < resolved.revision) return false;');
     expect(seam).toContain('return emptyStateForGraph(activeGraphId);');
-    expect(seam).toContain('revision: Math.max(current.loadedRevision, previewRevisionRef.current),');
+    expect(seam).toContain('revision: currentDraftRevision(current),');
     expect(seam).toContain('return currentHookState();');
     expect(app).toContain("url.searchParams.set('new', '1')");
     expect(app).toContain("url.searchParams.delete('new')");
@@ -174,7 +174,9 @@ describe('new draft request guard', () => {
     expect(flushPositions).toContain('graphId: scope.graphId');
 
     const reloadAfterConflict = body('const reloadAfterConflict = useCallback(', 'const propose = useCallback(');
-    expect(reloadAfterConflict).toMatch(/await workbench\.reload\(\);[\s\S]*?if \(!isDraftScopeCurrent\(scope\)\) return;/u);
+    expect(reloadAfterConflict).toMatch(/const state = await getWorkbench\(scope\.graphId\);[\s\S]*?if \(!appMountedRef\.current \|\| !isDraftScopeCurrent\(scope\)\) return;/u);
+    expect(reloadAfterConflict).toContain('draftEditEpochRef.current !== startedEditEpoch');
+    expect(reloadAfterConflict).toContain('isMigrationDraftWritePaused(scope)');
 
     const saveSecret = body('const handleSaveSecret = useCallback(', 'const handleRenameSecret = useCallback(');
     expect((saveSecret.match(/isDraftScopeCurrent\(scope\)/gu) ?? []).length).toBeGreaterThanOrEqual(4);

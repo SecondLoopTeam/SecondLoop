@@ -76,6 +76,14 @@ export interface TopBarProps {
   /** Decision 1A: compact green-dot 「桌面端」 entry, shown only in the desktop shell. */
   showDesktopButton?: boolean;
   onOpenDesktopManager?(): void;
+  /** True when the preload exposes the local migration channel (Issue #206). */
+  desktopMigrationAvailable?: boolean;
+  /** True while the in-memory migration channel is enabled. */
+  migrationChannelActive?: boolean;
+  /** True while the migration drawer is open; the top-bar pill hides then. */
+  migrationDrawerOpen?: boolean;
+  /** Re-opens the migration drawer from the green channel pill. */
+  onOpenMigrationDrawer?(): void;
   /** Evolution suggestions entry (Issue #153): the count of pending auto suggestions only. */
   evolutionPendingCount?: number;
   evolutionRunning?: boolean;
@@ -373,6 +381,21 @@ export function TopBar(props: TopBarProps) {
             <span className="hidden min-[1440px]:inline">)</span>
           </span>
         </BarButton>
+
+        {props.desktopMigrationAvailable === true &&
+        props.migrationChannelActive === true &&
+        props.migrationDrawerOpen !== true ? (
+          <button
+            type="button"
+            data-topbar-migration-pill="true"
+            title="点击查看导入指导或关闭通道，重启软件自动关闭"
+            onClick={() => props.onOpenMigrationDrawer?.()}
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-success-soft px-2.5 font-label-sm text-label-sm text-success-ink transition-colors hover:bg-success-soft/80 active:scale-95"
+          >
+            <span className="h-2 w-2 shrink-0 rounded-full bg-success animate-pulse-dot" />
+            <span className="whitespace-nowrap">迁移通道已开启</span>
+          </button>
+        ) : null}
 
         {props.showDesktopButton === true ? (
           <button

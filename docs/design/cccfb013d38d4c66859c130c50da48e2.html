@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop - AI 工作流工作台</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-fixed": "#2f1500",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "on-error": "#ffffff",
+            "on-surface": "#131b2e",
+            "on-surface-variant": "#434655",
+            "secondary-fixed": "#7ffc97",
+            "surface-container-high": "#e2e7ff",
+            "tertiary-container": "#a65900",
+            "on-secondary-fixed": "#002109",
+            "tertiary": "#824500",
+            "inverse-surface": "#283044",
+            "secondary-container": "#7cf994",
+            "on-secondary-container": "#007230",
+            "secondary": "#006e2d",
+            "secondary-fixed-dim": "#62df7d",
+            "primary-fixed-dim": "#b4c5ff",
+            "surface-container-low": "#f2f3ff",
+            "surface-tint": "#0053db",
+            "on-secondary": "#ffffff",
+            "primary-fixed": "#dbe1ff",
+            "outline-variant": "#c3c6d7",
+            "on-secondary-fixed-variant": "#005320",
+            "on-error-container": "#93000a",
+            "surface-container": "#eaedff",
+            "surface-container-lowest": "#ffffff",
+            "surface": "#faf8ff",
+            "inverse-primary": "#b4c5ff",
+            "on-tertiary-container": "#ffede1",
+            "surface-dim": "#d2d9f4",
+            "on-primary-fixed-variant": "#003ea8",
+            "primary-container": "#2563eb",
+            "on-primary-container": "#eeefff",
+            "surface-variant": "#dae2fd",
+            "on-tertiary": "#ffffff",
+            "error": "#ba1a1a",
+            "surface-bright": "#faf8ff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "surface-container-highest": "#dae2fd",
+            "on-primary-fixed": "#00174b",
+            "tertiary-fixed": "#ffdcc3",
+            "background": "#faf8ff",
+            "outline": "#737686",
+            "error-container": "#ffdad6",
+            "on-primary": "#ffffff",
+            "inverse-on-surface": "#eef0ff",
+            "on-background": "#131b2e",
+            "primary": "#004ac6"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "gutter": "0.75rem",
+            "space-md": "0.75rem",
+            "margin": "1rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem",
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "headline-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "mono-md": ["JetBrains Mono"],
+            "headline-sm": ["Inter"],
+            "title-md": ["Inter"],
+            "body-md": ["Inter"],
+            "label-md": ["Inter"],
+            "headline-lg": ["Inter"],
+            "body-sm": ["Inter"],
+            "label-sm": ["Inter"]
+          },
+          "fontSize": {
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .dot-grid-canvas {
+      background-color: #faf8ff;
+      background-image: radial-gradient(#c3c6d7 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+    @keyframes breathe {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.85); }
+    }
+    .animate-breathe {
+      animation: breathe 2.2s ease-in-out infinite;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased overflow-hidden select-none h-screen w-screen flex flex-col">
+<!-- 顶部 48px 导航栏 -->
+<header class="bg-surface-container-lowest border-b border-outline-variant flex justify-between items-center w-full px-space-lg h-12 z-40 shrink-0">
+<!-- 左侧区：macOS 交通灯 + 品牌 + 工作流下拉 + 运行记录 -->
+<div class="flex items-center gap-space-md">
+<!-- macOS 交通灯留白区 -->
+<div class="flex items-center gap-2 pr-space-sm">
+<span class="w-3 h-3 rounded-full bg-error/80 inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-tertiary-fixed-dim inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-secondary-fixed-dim inline-block"></span>
+</div>
+<!-- 品牌 Logo & 标题 -->
+<div class="flex items-center gap-space-sm pr-space-sm">
+<div class="w-6 h-6 rounded-lg bg-primary-container flex items-center justify-center text-on-primary-container">
+<span class="material-symbols-outlined text-base" style="font-size: 16px;">hub</span>
+</div>
+<span class="font-headline-sm text-headline-sm font-semibold text-on-surface tracking-tight">SecondLoop</span>
+</div>
+<div class="h-4 w-px bg-outline-variant"></div>
+<!-- 工作流下拉触发器（处于展开激活态） -->
+<div class="relative">
+<button class="flex items-center gap-space-xs px-space-sm h-7 rounded-lg bg-surface-container-low border border-primary-container/40 text-on-surface font-label-md text-label-md hover:bg-surface-container transition-all duration-150" id="workflow-dropdown-trigger">
+<span>内容选题与发布</span>
+<span class="material-symbols-outlined text-primary-container" style="font-size: 16px;">keyboard_arrow_down</span>
+</button>
+<!-- 展开的「工作流下拉菜单」 (300px 宽，纯白，1px #c3c6d7 边框，8px 圆角，轻量悬浮阴影) -->
+<div class="absolute left-0 top-9 w-72 bg-surface-container-lowest border border-outline-variant rounded-xl shadow-lg py-space-xs z-50" id="workflow-dropdown-menu">
+<!-- 上方工作流列表 (3 条) -->
+<div class="px-space-xs py-space-xs space-y-0.5">
+<button class="w-full flex items-center justify-between px-space-sm h-8 rounded-lg bg-surface-container-low text-on-surface font-label-md text-label-md">
+<span>内容选题与发布</span>
+<span class="material-symbols-outlined text-primary-container" style="font-size: 16px;">check</span>
+</button>
+<button class="w-full flex items-center justify-between px-space-sm h-8 rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface font-label-md text-label-md transition-colors">
+<span>竞品周报自动汇总</span>
+</button>
+<button class="w-full flex items-center justify-between px-space-sm h-8 rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface font-label-md text-label-md transition-colors">
+<span>社媒素材归档</span>
+</button>
+</div>
+<!-- 分割线 -->
+<div class="my-space-xs border-t border-outline-variant/60"></div>
+<!-- 下方操作区 -->
+<div class="px-space-xs py-space-xs space-y-0.5">
+<button class="w-full flex items-center gap-space-sm px-space-sm h-8 rounded-lg text-primary-container hover:bg-surface-container-low font-label-md text-label-md transition-colors">
+<span class="material-symbols-outlined" style="font-size: 16px;">add</span>
+<span>新建工作流</span>
+</button>
+<button class="w-full flex items-center gap-space-sm px-space-sm h-8 rounded-lg text-on-surface hover:bg-surface-container-low font-label-md text-label-md transition-colors">
+<span class="material-symbols-outlined text-on-surface-variant" style="font-size: 16px;">upload_file</span>
+<span>导入工作流…</span>
+</button>
+<!-- 新增菜单项：从外部助手迁移… -->
+<button class="w-full flex items-start gap-space-sm px-space-sm py-space-sm rounded-lg text-left hover:bg-surface-container-low transition-colors">
+<span class="material-symbols-outlined text-on-surface-variant mt-0.5" style="font-size: 16px;">move_up</span>
+<div class="flex flex-col">
+<span class="font-label-md text-label-md text-on-surface">从外部助手迁移…</span>
+<span class="font-label-sm text-label-sm text-outline">让 AI 助手直接把旧流程搬进来</span>
+</div>
+</button>
+<button class="w-full flex items-center gap-space-sm px-space-sm h-8 rounded-lg text-on-surface hover:bg-surface-container-low font-label-md text-label-md transition-colors">
+<span class="material-symbols-outlined text-on-surface-variant" style="font-size: 16px;">download</span>
+<span>导出当前工作流</span>
+</button>
+</div>
+</div>
+</div>
+<!-- 运行记录下拉 -->
+<button class="flex items-center gap-space-xs px-space-sm h-7 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface font-mono-md text-mono-md transition-colors">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>#12 已完成</span>
+<span class="material-symbols-outlined" style="font-size: 14px;">keyboard_arrow_down</span>
+</button>
+</div>
+<!-- 右侧区：告警摘要 + 运行/停止 + 图标操作 + 迁移通道胶囊 + 桌面端 + 明暗/设置 -->
+<div class="flex items-center gap-space-sm">
+<!-- 告警错误摘要 -->
+<span class="font-mono-sm text-mono-sm text-outline pr-space-xs">0 告警 · 0 错误</span>
+<!-- 蓝色主按钮：运行 -->
+<button class="flex items-center gap-1 px-space-md h-7 rounded-lg bg-primary-container text-on-primary-container font-label-md text-label-md hover:bg-primary active:scale-95 transition-all duration-150">
+<span class="material-symbols-outlined" style="font-size: 15px;">play_arrow</span>
+<span>运行</span>
+</button>
+<!-- 次按钮：停止 -->
+<button class="flex items-center gap-1 px-space-sm h-7 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface font-label-md text-label-md hover:bg-surface-container-low active:scale-95 transition-all duration-150">
+<span class="material-symbols-outlined text-on-surface-variant" style="font-size: 15px;">stop</span>
+<span>停止</span>
+</button>
+<div class="h-4 w-px bg-outline-variant mx-space-xs"></div>
+<!-- 整理画布 / 撤销 / 重做 / 交付物 图标按钮 -->
+<div class="flex items-center gap-0.5">
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" title="整理画布">
+<span class="material-symbols-outlined" style="font-size: 17px;">account_tree</span>
+</button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" title="撤销">
+<span class="material-symbols-outlined" style="font-size: 17px;">undo</span>
+</button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" title="重做">
+<span class="material-symbols-outlined" style="font-size: 17px;">redo</span>
+</button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" title="交付物">
+<span class="material-symbols-outlined" style="font-size: 17px;">inventory_2</span>
+</button>
+</div>
+<div class="h-4 w-px bg-outline-variant mx-space-xs"></div>
+<!-- 新增的绿色呼吸点状态胶囊：「迁移通道已开启」 + 下方克制深色悬浮提示条 -->
+<div class="relative">
+<button class="flex items-center gap-1.5 px-space-sm h-7 rounded-full bg-secondary-fixed/30 text-secondary font-label-md text-label-md hover:bg-secondary-fixed/50 transition-colors">
+<span class="w-2 h-2 rounded-full bg-secondary animate-breathe"></span>
+<span>迁移通道已开启</span>
+</button>
+<!-- 克制的深色悬浮提示条示例 -->
+<div class="absolute right-0 top-9 whitespace-nowrap px-space-md py-1.5 rounded-lg bg-on-surface text-on-primary font-label-sm text-label-sm shadow-md z-50">
+          点击查看导入指导或关闭通道，重启软件自动关闭
+        </div>
+</div>
+<!-- 中性边框带小绿点的「桌面端」按钮 -->
+<button class="flex items-center gap-1.5 px-space-sm h-7 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface font-label-md text-label-md hover:bg-surface-container-low transition-colors">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>桌面端</span>
+</button>
+<!-- 明暗切换图标 & 设置图标 -->
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" title="明暗切换">
+<span class="material-symbols-outlined" style="font-size: 17px;">light_mode</span>
+</button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" title="设置">
+<span class="material-symbols-outlined" style="font-size: 17px;">settings</span>
+</button>
+</div>
+</header>
+<!-- 背景点阵画布（100% 视口剩余高度） -->
+<main class="relative flex-1 w-full dot-grid-canvas overflow-hidden flex items-center justify-center">
+<!-- 简洁的 3 步流程节点图作为上下文 -->
+<div class="relative flex items-center gap-16 z-10">
+<!-- SVG 贝塞尔连线层 -->
+<svg class="absolute inset-0 w-full h-full pointer-events-none overflow-visible" style="z-index: 0;">
+<!-- 节点 1 到 节点 2 -->
+<path d="M 240 56 C 280 56, 264 56, 304 56" fill="none" stroke="#c3c6d7" stroke-width="1.5"></path>
+<!-- 节点 2 到 节点 3 -->
+<path d="M 544 56 C 584 56, 568 56, 608 56" fill="none" stroke="#c3c6d7" stroke-width="1.5"></path>
+</svg>
+<!-- 节点 1：抓取竞品动态 -->
+<div class="relative z-10 w-60 bg-surface-container-lowest border border-outline-variant rounded-xl overflow-hidden">
+<div class="h-8 px-space-md border-b border-outline-variant/50 flex items-center justify-between bg-surface-container-lowest">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-on-surface-variant" style="font-size: 15px;">travel_explore</span>
+<span class="font-title-md text-title-md text-on-surface">抓取竞品动态</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-secondary-fixed/30 text-secondary font-mono-sm text-mono-sm">已完成</span>
+</div>
+<div class="p-space-md space-y-2">
+<div class="flex items-center justify-between font-label-sm text-label-sm text-on-surface-variant">
+<span>输入 / 采集</span>
+<span class="font-mono-sm text-mono-sm text-outline">12 条记录</span>
+</div>
+<div class="flex items-center justify-between pt-1 border-t border-outline-variant/40 font-mono-sm text-mono-sm text-outline">
+<span>耗时 1.2s</span>
+<span>OUT →</span>
+</div>
+</div>
+</div>
+<!-- 节点 2：AI 提炼核心卖点 -->
+<div class="relative z-10 w-60 bg-surface-container-lowest border border-outline-variant rounded-xl overflow-hidden">
+<div class="h-8 px-space-md border-b border-outline-variant/50 flex items-center justify-between bg-surface-container-lowest">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-primary-container" style="font-size: 15px;">auto_awesome</span>
+<span class="font-title-md text-title-md text-on-surface">AI 提炼核心卖点</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-secondary-fixed/30 text-secondary font-mono-sm text-mono-sm">已完成</span>
+</div>
+<div class="p-space-md space-y-2">
+<div class="flex items-center justify-between font-label-sm text-label-sm text-on-surface-variant">
+<span>LLM 步骤</span>
+<span class="font-mono-sm text-mono-sm text-outline">1,420 tokens</span>
+</div>
+<div class="flex items-center justify-between pt-1 border-t border-outline-variant/40 font-mono-sm text-mono-sm text-outline">
+<span>→ IN</span>
+<span>OUT →</span>
+</div>
+</div>
+</div>
+<!-- 节点 3：生成图文发布草稿 -->
+<div class="relative z-10 w-60 bg-surface-container-lowest border border-outline-variant rounded-xl overflow-hidden">
+<div class="h-8 px-space-md border-b border-outline-variant/50 flex items-center justify-between bg-surface-container-lowest">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-on-surface-variant" style="font-size: 15px;">article</span>
+<span class="font-title-md text-title-md text-on-surface">生成图文发布草稿</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-secondary-fixed/30 text-secondary font-mono-sm text-mono-sm">已完成</span>
+</div>
+<div class="p-space-md space-y-2">
+<div class="flex items-center justify-between font-label-sm text-label-sm text-on-surface-variant">
+<span>输出产物</span>
+<span class="font-mono-sm text-mono-sm text-outline">Markdown</span>
+</div>
+<div class="flex items-center justify-between pt-1 border-t border-outline-variant/40 font-mono-sm text-mono-sm text-outline">
+<span>→ IN</span>
+<span>已就绪</span>
+</div>
+</div>
+</div>
+</div>
+</main>
+</body></html>
